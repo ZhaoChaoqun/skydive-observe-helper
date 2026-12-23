@@ -1,0 +1,7 @@
+"TRUE","STUN 打洞","stun",""
+"TRUE","DTLS 握手","dtls.handshake",""
+"TRUE","DataChannel","dtls.record.content_type == 23",""
+"TRUE","音频 Opus","rtp.p_type == 111",""
+"TRUE","视频","rtp && rtp.p_type != 111",""
+"TRUE","RTCP 反馈","rtcp",""
+"TRUE","HTTPS 域名","tls.handshake.extensions_server_name",""

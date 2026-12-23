@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Skydive Trace</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header id="top">
+  <div class="brand"><span class="logo"></span><span>Skydive Trace</span></div>
+  <div class="runbox">
+    <select id="runSelect" title="选择录制"></select>
+    <span id="modePill" class="pill">—</span>
+  </div>
+  <div class="kpi" id="kpiTtfa"><label>任务 → 首个动作 P50</label><b>–</b></div>
+  <div class="kpi" id="kpiGap"><label>结果 → 下一条命令 P50</label><b>–</b></div>
+  <div class="kpi" id="kpiExec"><label>命令 → 执行 P50</label><b>–</b></div>
+  <div class="kpi clock" id="kpiClock"><label>会话时钟</label><b>–</b></div>
+  <div class="controls">
+    <button id="recBtn">开始录制</button>
+    <button id="markBtn" title="在时间线上打一个标记">打点</button>
+    <button id="importBtn" title="从数据库和系统日志回溯某个时间段">回溯导入</button>
+  </div>
+</header>
+<div id="statusBar"></div>
+<main>
+  <section id="tracePanel" class="panel">
+    <div class="ph">
+      <span>步骤 Trace</span><span id="stepCount" class="muted"></span>
+      <label class="toggle"><input type="checkbox" id="showUser"> 显示我的操作</label>
+    </div>
+    <div id="traceList"></div>
+  </section>
+  <section id="screenPanel" class="panel">
+    <div class="ph" id="screenHead"><span>屏幕</span></div>
+    <div id="screenWrap"><canvas id="screen"></canvas></div>
+  </section>
+  <section id="sidePanel">
+    <div id="taskTabs"></div>
+    <div class="card" id="taskCard"></div>
+    <div class="card" id="modelCard"></div>
+    <div class="card action" id="actionCard"></div>
+    <div class="metrics" id="metricRow"></div>
+    <details class="card" id="rawCard"><summary>原始事件（本步骤时间窗）</summary><pre id="raw"></pre></details>
+  </section>
+</main>
+<footer id="timelinePanel">
+  <div id="tlHead">
+    <span id="tlSpan" class="chip strong">—</span>
+    <span id="tlSel" class="chip">—</span>
+    <span id="tlCounts" class="muted"></span>
+    <span class="spacer"></span>
+    <button id="playBtn" title="空格">▶ 回放</button>
+    <select id="speedSel"><option value="1">1×</option><option value="2">2×</option><option value="0.5">0.5×</option><option value="4">4×</option></select>
+    <button id="followBtn">跟随实时</button>
+    <button id="fitBtn">显示全部</button>
+  </div>
+  <div id="tlWrap"><canvas id="timeline"></canvas><div id="tip"></div></div>
+</footer>
+<script src="/static/app.js"></script>
+</body>
+</html>
+

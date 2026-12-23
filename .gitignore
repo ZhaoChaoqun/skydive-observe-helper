@@ -1,0 +1,22 @@
+# Compiled macOS probe binaries (built via `make build-probes`)
+skydive-trace/probe/sdprobe
+skydive-trace/probe/sdoverlay
+
+# Recorded sessions, captures, and runtime artifacts
+skydive-trace/runs/
+*.pcap
+*.pcapng
+*.mov
+*.mp4
+*.jsonl
+*.raw.csv
+*.raw.log
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+
+# Python & macOS clutter
+__pycache__/
+*.py[cod]
+.DS_Store
+.venv/

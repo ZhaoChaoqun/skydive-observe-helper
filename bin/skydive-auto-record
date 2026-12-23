@@ -1,0 +1,1443 @@
+#!/usr/bin/env python3
+"""
+skydive-auto-record: Non-invasive auto screen-recording + telemetry hook
+for both ChatGPT Skydive and Copilot Skydive.
+
+ChatGPT Skydive triggers (output -> ~/Desktop/skydive-logs/auto-s<N>-<YYYYMMDD-HHMMSS>/):
+  1. macOS unified log stream watching Skydive's ReplayKit / VCP screen stream
+     (fires at T=0.0s the instant voice/screen interaction starts).
+  2. Read-only watcher on ChatGPT Skydive's SQLite DB
+     (~/Library/Application Support/com.openai.sky.dive/Tasks/*/primary.sqlite3)
+     for pure-text turns and active-task keep-alive.
+  Launches:
+    - macOS native `screencapture -v -C -k -g` (cursor + click rings + mic audio)
+    - `sd.sh media` & `sd.sh all`
+
+Copilot Skydive trigger (output -> ~/Desktop/copilot-skydive-logs/copilot-auto-<sid>-<YYYYMMDD-HHMMSS>/):
+  - Read-only tail watcher on ~/Library/Application Support/CopilotSkydive/telemetry/events-*.jsonl
+    (fires on `turn.start` / `user.input` / `voice_session_started`, keeps alive on
+    `tool.call` / `assistant.raw_wire` / `assistant.reply`, stops cleanly after `turn.end`
+    or idle timeout).
+  Launches:
+    - macOS native `screencapture -v -C -k -g` (no ChatGPT-only sd.sh processes)
+    - Slices matching `events.jsonl` + copies matching `frames/*.jpg` + writes `summary.meta.json` & `summary.md`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import glob
+import json
+import os
+import pty
+import select
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+DEFAULT_DB_GLOB = os.path.expanduser(
+    "~/Library/Application Support/com.openai.sky.dive/Tasks/*/primary.sqlite3"
+)
+DEFAULT_OUT_DIR = os.path.expanduser("~/Desktop/skydive-logs")
+DEFAULT_COPILOT_TELEMETRY_DIR = os.path.expanduser(
+    "~/Library/Application Support/CopilotSkydive/telemetry"
+)
+DEFAULT_COPILOT_OUT_DIR = os.path.expanduser("~/Desktop/copilot-skydive-logs")
+def _resolve_default_sd_sh() -> str:
+    env_override = os.environ.get("SKYDIVE_SD_SH", "").strip()
+    if env_override:
+        return os.path.expanduser(env_override)
+    repo_sd_sh = Path(__file__).resolve().parent.parent / "skydive-observe" / "sd.sh"
+    if repo_sd_sh.is_file():
+        return str(repo_sd_sh)
+    return str(repo_sd_sh)
+
+
+DEFAULT_SD_SH = _resolve_default_sd_sh()
+STATE_DIR = Path(os.path.expanduser("~/.local/state/skydive-auto-record"))
+PID_FILE = STATE_DIR / "daemon.pid"
+LOG_FILE = STATE_DIR / "daemon.log"
+
+MEDIA_LOG_PREDICATE = (
+    'process == "Skydive" AND ('
+    'eventMessage CONTAINS "captureScreenshot" OR '
+    'eventMessage CONTAINS "RPDaemonProxy" OR '
+    'eventMessage CONTAINS "VCPRateControlSession ("'
+    ")"
+)
+
+
+def now_str() -> str:
+    return dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def ts_slug() -> str:
+    return dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+
+
+def log(msg: str) -> None:
+    line = f"[{now_str()}] {msg}"
+    print(line, flush=True)
+
+
+def notify(title: str, subtitle: str) -> None:
+    try:
+        script = (
+            f'display notification {json.dumps(subtitle)} '
+            f'with title {json.dumps(title)}'
+        )
+        subprocess.run(
+            ["/usr/bin/osascript", "-e", script],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+            check=False,
+        )
+    except Exception:
+        pass
+
+
+def find_latest_db(pattern: str = DEFAULT_DB_GLOB) -> Path | None:
+    candidates = [Path(p) for p in glob.glob(pattern) if os.path.isfile(p)]
+    if not candidates:
+        return None
+
+    def mtime_key(p: Path) -> float:
+        wal = Path(str(p) + "-wal")
+        return max(
+            p.stat().st_mtime,
+            wal.stat().st_mtime if wal.exists() else 0.0,
+        )
+
+    candidates.sort(key=mtime_key, reverse=True)
+    return candidates[0]
+
+
+def db_fingerprint(db_path: Path) -> tuple[float, int, float, int]:
+    st = db_path.stat()
+    wal = Path(str(db_path) + "-wal")
+    if wal.exists():
+        wst = wal.stat()
+        return (st.st_mtime, st.st_size, wst.st_mtime, wst.st_size)
+    return (st.st_mtime, st.st_size, 0.0, 0)
+
+
+def query_db_state(db_path: Path) -> dict[str, Any]:
+    uri = f"file:{db_path}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=0.5)
+    try:
+        cur = conn.cursor()
+        row = cur.execute(
+            "SELECT number, activity, writer_pid FROM history_session LIMIT 1"
+        ).fetchone()
+        session_num = int(row[0]) if row and row[0] is not None else 0
+        session_activity = float(row[1]) if row and row[1] is not None else 0.0
+        writer_pid = int(row[2]) if row and row[2] is not None else 0
+
+        item_row = cur.execute(
+            "SELECT id, kind, created FROM history_items ORDER BY created DESC, id DESC LIMIT 1"
+        ).fetchone()
+        latest_item_id = item_row[0] if item_row else ""
+        latest_item_kind = item_row[1] if item_row else ""
+        latest_item_created = float(item_row[2]) if item_row and item_row[2] else 0.0
+
+        active_tasks: list[dict[str, Any]] = []
+        recent_tasks: list[dict[str, Any]] = []
+        for tid, rec in cur.execute(
+            "SELECT id, CAST(record AS TEXT) FROM tasks ORDER BY id DESC LIMIT 12"
+        ):
+            try:
+                parsed = json.loads(rec)
+            except Exception:
+                continue
+            parsed["id"] = tid
+            recent_tasks.append(parsed)
+            if parsed.get("state") == "active":
+                active_tasks.append(parsed)
+
+        return {
+            "session_num": session_num,
+            "session_activity": session_activity,
+            "writer_pid": writer_pid,
+            "latest_item_id": latest_item_id,
+            "latest_item_kind": latest_item_kind,
+            "latest_item_created": latest_item_created,
+            "active_tasks": active_tasks,
+            "recent_tasks": recent_tasks,
+        }
+    finally:
+        conn.close()
+
+
+def query_session_details(
+    db_path: Path, start_epoch: float, end_epoch: float
+) -> dict[str, Any]:
+    uri = f"file:{db_path}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=1.0)
+    try:
+        cur = conn.cursor()
+        items = []
+        for iid, kind, created, rec_len in cur.execute(
+            "SELECT id, kind, created, length(record) FROM history_items "
+            "WHERE created >= ? AND created <= ? ORDER BY created ASC, id ASC",
+            (start_epoch - 1.5, end_epoch + 1.5),
+        ):
+            items.append(
+                {
+                    "id": iid,
+                    "kind": kind,
+                    "created": created,
+                    "bytes": rec_len,
+                }
+            )
+
+        tasks = []
+        for tid, rec in cur.execute(
+            "SELECT id, CAST(record AS TEXT) FROM tasks ORDER BY id DESC LIMIT 40"
+        ):
+            try:
+                parsed = json.loads(rec)
+            except Exception:
+                continue
+            t_created = float(parsed.get("created") or 0)
+            t_changed = float(parsed.get("changed") or 0)
+            t_accessed = float(parsed.get("last_accessed") or 0)
+            if (
+                (start_epoch - 2.0 <= t_created <= end_epoch + 2.0)
+                or (start_epoch - 2.0 <= t_changed <= end_epoch + 2.0)
+                or (start_epoch - 2.0 <= t_accessed <= end_epoch + 2.0)
+            ):
+                parsed["id"] = tid
+                tasks.append(parsed)
+        tasks.sort(key=lambda t: t.get("id", 0))
+        return {"items": items, "tasks": tasks}
+    finally:
+        conn.close()
+
+
+def _drain_fd_to_file(fd: int, dest: Path, stop_evt: threading.Event) -> None:
+    try:
+        with open(dest, "ab") as f:
+            while not stop_evt.is_set():
+                try:
+                    r, _, _ = select.select([fd], [], [], 0.25)
+                except (ValueError, OSError):
+                    break
+                if not r:
+                    continue
+                try:
+                    chunk = os.read(fd, 8192)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                f.write(chunk)
+                f.flush()
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _bpf_writable() -> bool:
+    return os.access("/dev/bpf0", os.R_OK | os.W_OK)
+
+
+def _skydive_running() -> bool:
+    res = subprocess.run(
+        ["/usr/bin/pgrep", "-x", "Skydive"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    return res.returncode == 0
+
+
+def _copilot_skydive_running() -> bool:
+    res = subprocess.run(
+        ["/usr/bin/pgrep", "-x", "CopilotSkydive"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    return res.returncode == 0
+
+
+COPILOT_START_EVENTS = {
+    "turn.start",
+    "user.input",
+    "voice_session_started",
+}
+COPILOT_ACTIVITY_EVENTS = {
+    "turn.start",
+    "user.input",
+    "voice_session_started",
+    "tool.call",
+    "assistant.first_token",
+    "assistant.raw_wire",
+    "assistant.reply",
+    "wire.parse_error",
+    "terra.usage",
+    "protocol.ab_timing",
+    "ws.event",
+    "error",
+}
+COPILOT_STOP_EVENTS = {
+    "turn.end",
+    "voice_session_stopped",
+}
+
+
+class CopilotTelemetryWatcher:
+    """Read-only tail watcher for CopilotSkydive's events-YYYYMMDD.jsonl files."""
+
+    def __init__(self, telemetry_dir: Path) -> None:
+        self.telemetry_dir = telemetry_dir
+        self._offsets: dict[Path, int] = {}
+        self._initialized = False
+
+    def _event_files(self) -> list[Path]:
+        if not self.telemetry_dir.is_dir():
+            return []
+        files = sorted(
+            (p for p in self.telemetry_dir.glob("events-*.jsonl") if p.is_file()),
+            key=lambda p: p.stat().st_mtime,
+        )
+        return files
+
+    def prime_baseline(self) -> None:
+        """Seek existing files to EOF so historical events never trigger recording."""
+        for p in self._event_files():
+            try:
+                self._offsets[p] = p.stat().st_size
+            except OSError:
+                continue
+        self._initialized = True
+
+    def poll_new_events(self) -> list[tuple[Path, str, dict[str, Any]]]:
+        if not self._initialized:
+            self.prime_baseline()
+            return []
+
+        results: list[tuple[Path, str, dict[str, Any]]] = []
+        current_files = self._event_files()
+        # Only track the most recent 3 daily files to keep overhead near zero.
+        for p in current_files[-3:]:
+            try:
+                size = p.stat().st_size
+            except OSError:
+                continue
+            prev_offset = self._offsets.get(p)
+            if prev_offset is None:
+                # Brand-new file created after daemon startup (e.g., midnight rollover or first run):
+                # read from offset 0 so we don't miss the very first turn.start!
+                prev_offset = 0
+            elif size < prev_offset:
+                # File truncated / rotated
+                prev_offset = 0
+            if size == prev_offset:
+                continue
+
+            try:
+                with open(p, "rb") as f:
+                    f.seek(prev_offset)
+                    chunk = f.read(size - prev_offset)
+                    new_offset = f.tell()
+            except OSError:
+                continue
+
+            # Only advance offset through the last complete newline so partial lines wait.
+            last_nl = chunk.rfind(b"\n")
+            if last_nl == -1:
+                continue
+            complete_bytes = chunk[: last_nl + 1]
+            self._offsets[p] = prev_offset + len(complete_bytes)
+
+            for raw_bytes in complete_bytes.splitlines():
+                raw_line = raw_bytes.decode("utf-8", "ignore").strip()
+                if not raw_line:
+                    continue
+                try:
+                    evt = json.loads(raw_line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(evt, dict):
+                    results.append((p, raw_line, evt))
+        return results
+
+
+class CopilotRecordingSession:
+    """Dedicated screen-recording + telemetry archive bundle for CopilotSkydive."""
+
+    def __init__(
+        self,
+        sid: str,
+        out_root: Path,
+        telemetry_dir: Path,
+        display: int,
+        with_mic: bool,
+        show_clicks: bool,
+        notify_enabled: bool,
+        trigger_source: str,
+    ) -> None:
+        self.sid = sid or "copilot"
+        self.out_root = out_root
+        self.telemetry_dir = telemetry_dir
+        self.display = display
+        self.with_mic = with_mic
+        self.show_clicks = show_clicks
+        self.notify_enabled = notify_enabled
+        self.trigger_source = trigger_source
+
+        self.started_epoch = time.time()
+        self.last_activity_mono = time.monotonic()
+        self.turn_active = True
+        self.last_turn_end_mono: float = 0.0
+        self.voice_active = False
+
+        safe_sid = "".join(ch for ch in self.sid if ch.isalnum() or ch in ("-", "_"))[:16] or "copilot"
+        self.slug = f"copilot-auto-{safe_sid}-{ts_slug()}"
+        self.bundle_dir = out_root / self.slug
+        self.video_path = self.bundle_dir / "recording.mov"
+        self.events_path = self.bundle_dir / "events.jsonl"
+        self.frames_dir = self.bundle_dir / "frames"
+        self.meta_path = self.bundle_dir / "summary.meta.json"
+        self.md_path = self.bundle_dir / "summary.md"
+
+        self.rec_proc: subprocess.Popen[bytes] | None = None
+        self.raw_event_lines: list[str] = []
+        self.events: list[dict[str, Any]] = []
+        self.seen_sids: set[str] = {self.sid}
+
+    def start(self) -> None:
+        self.bundle_dir.mkdir(parents=True, exist_ok=True)
+        cmd = ["/usr/sbin/screencapture", "-v", "-C", "-x", "-D", str(self.display)]
+        if self.show_clicks:
+            cmd.append("-k")
+        if self.with_mic:
+            cmd.append("-g")
+        cmd.append(str(self.video_path))
+        self.rec_proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        log(
+            f"COPILOT SESSION START [{self.trigger_source}] sid={self.sid} "
+            f"rec_pid={self.rec_proc.pid} -> {self.bundle_dir}"
+        )
+        if self.notify_enabled:
+            notify(
+                "Copilot Skydive 自动录屏已开启",
+                f"录屏 + 遥测归档 -> {self.bundle_dir.name}",
+            )
+
+    def record_event(self, raw_line: str, evt: dict[str, Any]) -> None:
+        self.raw_event_lines.append(raw_line)
+        self.events.append(evt)
+        sid = evt.get("sid")
+        if isinstance(sid, str) and sid:
+            self.seen_sids.add(sid)
+        name = str(evt.get("name") or "")
+        now_m = time.monotonic()
+        if name in COPILOT_ACTIVITY_EVENTS:
+            self.last_activity_mono = now_m
+        if name == "voice_session_started":
+            self.voice_active = True
+            self.turn_active = True
+            self.last_turn_end_mono = 0.0
+        elif name == "voice_session_stopped":
+            self.voice_active = False
+            self.last_turn_end_mono = now_m
+            self.turn_active = False
+        elif name in ("turn.start", "user.input"):
+            self.turn_active = True
+            self.last_turn_end_mono = 0.0
+        elif name == "turn.end":
+            self.turn_active = False
+            self.last_turn_end_mono = now_m
+
+    def is_alive(self) -> bool:
+        return self.rec_proc is not None and self.rec_proc.poll() is None
+
+    def _copy_matching_frames(self) -> list[str]:
+        copied: list[str] = []
+        if not self.telemetry_dir.is_dir():
+            return copied
+        wanted_names: set[str] = set()
+        for evt in self.events:
+            shot = evt.get("screenshot")
+            if isinstance(shot, str) and shot:
+                wanted_names.add(shot)
+
+        candidate_dirs: list[Path] = []
+        for sid in self.seen_sids:
+            for d in sorted(self.telemetry_dir.glob(f"frames-*-{sid}")):
+                if d.is_dir():
+                    candidate_dirs.append(d)
+
+        if not candidate_dirs:
+            return copied
+
+        self.frames_dir.mkdir(parents=True, exist_ok=True)
+        seen_dest: set[str] = set()
+        for d in candidate_dirs:
+            for jpg in sorted(d.glob("*.jpg")):
+                try:
+                    mtime = jpg.stat().st_mtime
+                except OSError:
+                    continue
+                in_window = (self.started_epoch - 2.0) <= mtime <= (time.time() + 2.0)
+                if not in_window and jpg.name not in wanted_names:
+                    continue
+                if jpg.name in seen_dest:
+                    continue
+                try:
+                    shutil.copy2(jpg, self.frames_dir / jpg.name)
+                    seen_dest.add(jpg.name)
+                    copied.append(jpg.name)
+                except OSError:
+                    continue
+        return copied
+
+    def stop(self, reason: str) -> None:
+        ended_epoch = time.time()
+        duration = max(0.0, ended_epoch - self.started_epoch)
+        rec_rc = None
+        err_text = ""
+
+        if self.rec_proc is not None:
+            if self.rec_proc.poll() is None:
+                try:
+                    self.rec_proc.send_signal(signal.SIGINT)
+                    _, stderr_bytes = self.rec_proc.communicate(timeout=12)
+                    err_text = (stderr_bytes or b"").decode("utf-8", "ignore").strip()
+                except subprocess.TimeoutExpired:
+                    self.rec_proc.terminate()
+                    try:
+                        self.rec_proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        self.rec_proc.kill()
+                rec_rc = self.rec_proc.returncode
+            else:
+                rec_rc = self.rec_proc.returncode
+                if self.rec_proc.stderr:
+                    err_text = self.rec_proc.stderr.read().decode("utf-8", "ignore").strip()
+
+        if self.raw_event_lines:
+            self.events_path.write_text(
+                "\n".join(self.raw_event_lines) + "\n", encoding="utf-8"
+            )
+
+        copied_frames = self._copy_matching_frames()
+        size_bytes = self.video_path.stat().st_size if self.video_path.exists() else 0
+
+        prompts = [
+            str(e.get("prompt") or e.get("text") or "")
+            for e in self.events
+            if e.get("name") in ("turn.start", "user.input")
+            and (e.get("prompt") or e.get("text"))
+        ]
+        tool_calls = [e for e in self.events if e.get("name") == "tool.call"]
+        parse_errors = [e for e in self.events if e.get("name") == "wire.parse_error"]
+        raw_wires = [e for e in self.events if e.get("name") == "assistant.raw_wire"]
+        frontmost_apps = sorted(
+            {
+                str(e.get("frontmost_app"))
+                for e in self.events
+                if isinstance(e.get("frontmost_app"), str) and e.get("frontmost_app")
+            }
+        )
+
+        meta = {
+            "app": "CopilotSkydive",
+            "sid": self.sid,
+            "sids": sorted(self.seen_sids),
+            "trigger_source": self.trigger_source,
+            "reason": reason,
+            "started_at": dt.datetime.fromtimestamp(self.started_epoch).isoformat(),
+            "ended_at": dt.datetime.fromtimestamp(ended_epoch).isoformat(),
+            "duration_sec": round(duration, 2),
+            "display": self.display,
+            "with_mic": self.with_mic,
+            "show_clicks": self.show_clicks,
+            "bundle_dir": str(self.bundle_dir),
+            "video_path": str(self.video_path),
+            "video_bytes": size_bytes,
+            "screencapture_rc": rec_rc,
+            "screencapture_stderr": err_text,
+            "event_count": len(self.events),
+            "tool_call_count": len(tool_calls),
+            "wire_parse_error_count": len(parse_errors),
+            "assistant_raw_wire_count": len(raw_wires),
+            "frames_copied": len(copied_frames),
+            "frontmost_apps": frontmost_apps,
+            "prompts": prompts,
+        }
+        self.meta_path.write_text(
+            json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
+        lines = [
+            f"# Copilot Skydive 自动录屏归档 — SID `{self.sid}`",
+            "",
+            f"- 归档目录：`{self.bundle_dir}`",
+            f"- 视频文件：`{self.video_path}`（{size_bytes / (1024 * 1024):.2f} MB）",
+            f"- 触发源：`{self.trigger_source}` | 结束原因：`{reason}`",
+            f"- 时间：{meta['started_at']} → {meta['ended_at']}（耗时 {meta['duration_sec']}s）",
+            f"- 事件数：{len(self.events)}（`tool.call`: {len(tool_calls)}，`assistant.raw_wire`: {len(raw_wires)}，`wire.parse_error`: {len(parse_errors)}）",
+            f"- 归档截帧：{len(copied_frames)} 张（`frames/`）",
+            f"- 前台应用：{', '.join(frontmost_apps) if frontmost_apps else '未记录'}",
+            "",
+            "## 本轮用户输入",
+        ]
+        if prompts:
+            for p in prompts:
+                lines.append(f"- {p}")
+        else:
+            lines.append("- （无文本提示或已开启脱敏）")
+        self.md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        log(
+            f"COPILOT SESSION STOP  sid={self.sid} dur={duration:.1f}s "
+            f"video={size_bytes / (1024 * 1024):.2f}MB rec_rc={rec_rc} "
+            f"events={len(self.events)} tools={len(tool_calls)} frames={len(copied_frames)} "
+            f"reason={reason}"
+        )
+        if err_text:
+            log(f"screencapture stderr: {err_text}")
+        if self.notify_enabled:
+            notify(
+                "Copilot Skydive 录屏与遥测已保存",
+                f"{self.bundle_dir.name} ({duration:.1f}s, {size_bytes / (1024 * 1024):.1f} MB)",
+            )
+
+
+class MediaTriggerMonitor:
+    """Background `log stream` reader that fires at T=0.0s when Skydive starts streaming."""
+
+    def __init__(self, enabled: bool) -> None:
+        self.enabled = enabled
+        self.lock = threading.Lock()
+        self.last_active_mono: float = 0.0
+        self.last_stop_mono: float = 0.0
+        self.active_events: int = 0
+        self.proc: subprocess.Popen[str] | None = None
+        self.stop_evt = threading.Event()
+        self.thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        if not self.enabled:
+            return
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self) -> None:
+        while not self.stop_evt.is_set():
+            try:
+                self.proc = subprocess.Popen(
+                    [
+                        "/usr/bin/log",
+                        "stream",
+                        "--style",
+                        "compact",
+                        "--predicate",
+                        MEDIA_LOG_PREDICATE,
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    bufsize=1,
+                )
+                assert self.proc.stdout is not None
+                for line in self.proc.stdout:
+                    if self.stop_evt.is_set():
+                        break
+                    if not line or line.startswith("Filtering") or line.startswith("Timestamp"):
+                        continue
+                    now_m = time.monotonic()
+                    is_stop = (
+                        "RPDaemonProxy stop" in line
+                        or "stopRemoteQueue" in line
+                        or "VCPRateControlSession is invalidated" in line
+                    )
+                    with self.lock:
+                        if is_stop:
+                            self.last_stop_mono = now_m
+                        else:
+                            self.last_active_mono = now_m
+                            self.active_events += 1
+            except Exception as exc:
+                log(f"WARN media log monitor error: {exc}")
+            finally:
+                if self.proc is not None and self.proc.poll() is None:
+                    try:
+                        self.proc.terminate()
+                        self.proc.wait(timeout=2)
+                    except Exception:
+                        pass
+                self.proc = None
+            if not self.stop_evt.is_set():
+                time.sleep(1.0)
+
+    def snapshot(self) -> tuple[int, float, float]:
+        with self.lock:
+            return (self.active_events, self.last_active_mono, self.last_stop_mono)
+
+    def stop(self) -> None:
+        self.stop_evt.set()
+        if self.proc is not None and self.proc.poll() is None:
+            try:
+                self.proc.terminate()
+            except Exception:
+                pass
+
+
+class RecordingSession:
+    def __init__(
+        self,
+        session_num: int,
+        out_root: Path,
+        display: int,
+        with_mic: bool,
+        show_clicks: bool,
+        notify_enabled: bool,
+        sd_sh_path: Path | None,
+        enable_sd_media: bool,
+        enable_sd_all: bool,
+        trigger_source: str,
+    ) -> None:
+        self.session_num = session_num
+        self.out_root = out_root
+        self.display = display
+        self.with_mic = with_mic
+        self.show_clicks = show_clicks
+        self.notify_enabled = notify_enabled
+        self.sd_sh_path = sd_sh_path
+        self.enable_sd_media = enable_sd_media
+        self.enable_sd_all = enable_sd_all
+        self.trigger_source = trigger_source
+
+        self.started_epoch = time.time()
+        self.last_activity_mono = time.monotonic()
+        self.slug = f"auto-s{session_num}-{ts_slug()}"
+        self.bundle_dir = out_root / self.slug
+        self.video_path = self.bundle_dir / "recording.mov"
+        self.meta_path = self.bundle_dir / "summary.meta.json"
+        self.md_path = self.bundle_dir / "summary.md"
+
+        self.rec_proc: subprocess.Popen[bytes] | None = None
+        self.media_proc: subprocess.Popen[bytes] | None = None
+        self.all_proc: subprocess.Popen[bytes] | None = None
+        self.all_pty_master: int | None = None
+        self.all_drain_stop = threading.Event()
+        self.all_drain_thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        self.bundle_dir.mkdir(parents=True, exist_ok=True)
+
+        # 1. Start macOS native screencapture
+        cmd = ["/usr/sbin/screencapture", "-v", "-C", "-x", "-D", str(self.display)]
+        if self.show_clicks:
+            cmd.append("-k")
+        if self.with_mic:
+            cmd.append("-g")
+        cmd.append(str(self.video_path))
+        self.rec_proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+
+        # Shared env for sd.sh so all outputs land inside self.bundle_dir
+        sd_env = os.environ.copy()
+        sd_env["SD_LOG_DIR"] = str(self.bundle_dir)
+        if not _bpf_writable():
+            sd_env["SD_NO_CAPTURE"] = "1"
+
+        sd_ready = self.sd_sh_path is not None and self.sd_sh_path.is_file()
+
+        # 2. Start `./sd.sh media`
+        if sd_ready and self.enable_sd_media:
+            media_out = open(self.bundle_dir / "sd-media.console.log", "wb")
+            try:
+                self.media_proc = subprocess.Popen(
+                    ["/bin/bash", str(self.sd_sh_path), "media"],
+                    cwd=str(self.sd_sh_path.parent),
+                    env=sd_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=media_out,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+            finally:
+                media_out.close()
+
+        # 3. Start `./sd.sh all` inside a PTY so `awk > "/dev/tty"` works and
+        #    SIGINT cleanly triggers stop_all + sd_analyze.py report generation.
+        if sd_ready and self.enable_sd_all and _skydive_running():
+            master_fd, slave_fd = pty.openpty()
+            try:
+                self.all_proc = subprocess.Popen(
+                    ["/bin/bash", str(self.sd_sh_path), "all"],
+                    cwd=str(self.sd_sh_path.parent),
+                    env=sd_env,
+                    stdin=slave_fd,
+                    stdout=slave_fd,
+                    stderr=slave_fd,
+                    start_new_session=True,
+                    close_fds=True,
+                )
+            finally:
+                os.close(slave_fd)
+            self.all_pty_master = master_fd
+            self.all_drain_thread = threading.Thread(
+                target=_drain_fd_to_file,
+                args=(
+                    master_fd,
+                    self.bundle_dir / "sd-all.console.log",
+                    self.all_drain_stop,
+                ),
+                daemon=True,
+            )
+            self.all_drain_thread.start()
+
+        log(
+            f"SESSION START [{self.trigger_source}] s={self.session_num} "
+            f"rec_pid={self.rec_proc.pid} "
+            f"media_pid={self.media_proc.pid if self.media_proc else None} "
+            f"all_pid={self.all_proc.pid if self.all_proc else None} "
+            f"-> {self.bundle_dir}"
+        )
+        if self.notify_enabled:
+            notify(
+                "Skydive 全套采集已开启",
+                f"录屏 + media + all -> {self.bundle_dir.name}",
+            )
+
+    def touch(self) -> None:
+        self.last_activity_mono = time.monotonic()
+
+    def is_alive(self) -> bool:
+        return self.rec_proc is not None and self.rec_proc.poll() is None
+
+    def _stop_sd_media(self) -> int | None:
+        if self.media_proc is None:
+            return None
+        try:
+            if self.media_proc.poll() is None:
+                os.killpg(self.media_proc.pid, signal.SIGTERM)
+                self.media_proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(self.media_proc.pid, signal.SIGKILL)
+            except Exception:
+                pass
+        except ProcessLookupError:
+            pass
+        return self.media_proc.returncode
+
+    def _stop_sd_all(self) -> int | None:
+        if self.all_proc is None:
+            return None
+        try:
+            if self.all_proc.poll() is None:
+                # Send SIGINT directly to sd.sh bash PID so its `trap ... INT`
+                # runs `stop_all` and then executes `sd_analyze.py` to generate
+                # report.md, report.html, and timeline.csv!
+                os.kill(self.all_proc.pid, signal.SIGINT)
+                self.all_proc.wait(timeout=25)
+        except subprocess.TimeoutExpired:
+            log("WARN sd.sh all timed out finalizing report; terminating group")
+            try:
+                os.killpg(self.all_proc.pid, signal.SIGTERM)
+                self.all_proc.wait(timeout=5)
+            except Exception:
+                try:
+                    os.killpg(self.all_proc.pid, signal.SIGKILL)
+                except Exception:
+                    pass
+        except ProcessLookupError:
+            pass
+        finally:
+            self.all_drain_stop.set()
+            if self.all_drain_thread is not None:
+                self.all_drain_thread.join(timeout=2.0)
+        return self.all_proc.returncode
+
+    def stop(self, db_path: Path | None, reason: str) -> None:
+        ended_epoch = time.time()
+        duration = max(0.0, ended_epoch - self.started_epoch)
+        rec_rc = None
+        err_text = ""
+
+        # 1. Stop screencapture cleanly via SIGINT
+        if self.rec_proc is not None:
+            if self.rec_proc.poll() is None:
+                try:
+                    self.rec_proc.send_signal(signal.SIGINT)
+                    _, stderr_bytes = self.rec_proc.communicate(timeout=12)
+                    err_text = (stderr_bytes or b"").decode("utf-8", "ignore").strip()
+                except subprocess.TimeoutExpired:
+                    self.rec_proc.terminate()
+                    try:
+                        self.rec_proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        self.rec_proc.kill()
+                rec_rc = self.rec_proc.returncode
+            else:
+                rec_rc = self.rec_proc.returncode
+                if self.rec_proc.stderr:
+                    err_text = self.rec_proc.stderr.read().decode("utf-8", "ignore").strip()
+
+        # 2. Stop sd.sh media and sd.sh all (triggers report.md/html/timeline.csv)
+        media_rc = self._stop_sd_media()
+        all_rc = self._stop_sd_all()
+
+        size_bytes = self.video_path.stat().st_size if self.video_path.exists() else 0
+        details: dict[str, Any] = {"items": [], "tasks": []}
+        if db_path is not None and db_path.exists():
+            try:
+                details = query_session_details(db_path, self.started_epoch, ended_epoch)
+            except Exception as exc:
+                log(f"WARN failed reading session details: {exc}")
+
+        session_dirs = sorted(str(p) for p in self.bundle_dir.glob("session-*"))
+        media_logs = sorted(str(p) for p in self.bundle_dir.glob("media-*.log"))
+
+        meta = {
+            "session_num": self.session_num,
+            "trigger_source": self.trigger_source,
+            "reason": reason,
+            "started_at": dt.datetime.fromtimestamp(self.started_epoch).isoformat(),
+            "ended_at": dt.datetime.fromtimestamp(ended_epoch).isoformat(),
+            "duration_sec": round(duration, 2),
+            "display": self.display,
+            "with_mic": self.with_mic,
+            "show_clicks": self.show_clicks,
+            "bundle_dir": str(self.bundle_dir),
+            "video_path": str(self.video_path),
+            "video_bytes": size_bytes,
+            "screencapture_rc": rec_rc,
+            "screencapture_stderr": err_text,
+            "sd_media_rc": media_rc,
+            "sd_all_rc": all_rc,
+            "sd_session_dirs": session_dirs,
+            "sd_media_logs": media_logs,
+            "tasks": details["tasks"],
+            "history_item_count": len(details["items"]),
+            "command_count": sum(1 for x in details["items"] if x["kind"] == "command"),
+            "command_result_count": sum(
+                1 for x in details["items"] if x["kind"] == "command_result"
+            ),
+            "items": details["items"],
+        }
+        self.meta_path.write_text(
+            json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
+        lines = [
+            f"# Skydive 自动采集归档 — Session #{self.session_num}",
+            "",
+            f"- 归档目录：`{self.bundle_dir}`",
+            f"- 视频文件：`{self.video_path}`（{size_bytes / (1024 * 1024):.2f} MB）",
+            f"- 触发源：`{self.trigger_source}` | 结束原因：`{reason}`",
+            f"- 时间：{meta['started_at']} → {meta['ended_at']}（耗时 {meta['duration_sec']}s）",
+            f"- `sd.sh media` 日志：{', '.join(media_logs) if media_logs else '未启用'}",
+            f"- `sd.sh all` 会话目录：{', '.join(session_dirs) if session_dirs else '未启用'}",
+            f"- 历史记录：{meta['history_item_count']} 条（命令 {meta['command_count']}，结果 {meta['command_result_count']}）",
+            "",
+            "## 本轮涉及任务（含本轮读取的历史任务）",
+        ]
+        if details["tasks"]:
+            for t in details["tasks"]:
+                lines.append(
+                    f"- Task #{t.get('id')} [{t.get('state')}] "
+                    f"请求：「{t.get('request', '')}」 标题：「{t.get('title', '')}」"
+                )
+        else:
+            lines.append("- （未产生任务记录，可能为纯语音对话或短暂唤醒）")
+        self.md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        log(
+            f"SESSION STOP  s={self.session_num} dur={duration:.1f}s "
+            f"video={size_bytes / (1024 * 1024):.2f}MB rec_rc={rec_rc} "
+            f"media_rc={media_rc} all_rc={all_rc} reason={reason} "
+            f"tasks={len(details['tasks'])}"
+        )
+        if err_text:
+            log(f"screencapture stderr: {err_text}")
+        if self.notify_enabled:
+            notify(
+                "Skydive 采集与报告已保存",
+                f"{self.bundle_dir.name} ({duration:.1f}s, {size_bytes / (1024 * 1024):.1f} MB)",
+            )
+
+
+def run_watcher(args: argparse.Namespace) -> int:
+    out_dir = Path(os.path.expanduser(args.out_dir))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    copilot_enabled = not args.no_copilot
+    copilot_out_dir = Path(os.path.expanduser(args.copilot_out_dir))
+    copilot_telemetry_dir = Path(os.path.expanduser(args.copilot_telemetry_dir))
+    if copilot_enabled:
+        copilot_out_dir.mkdir(parents=True, exist_ok=True)
+
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
+
+    stop_requested = False
+
+    def handle_term(signum: int, _frame: Any) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+        log(f"Received signal {signum}, shutting down...")
+
+    signal.signal(signal.SIGINT, handle_term)
+    signal.signal(signal.SIGTERM, handle_term)
+
+    sd_sh_path = Path(os.path.expanduser(args.sd_sh)) if args.sd_sh else None
+    db_path = Path(args.db) if args.db else find_latest_db()
+
+    media_mon = MediaTriggerMonitor(enabled=not args.no_log_trigger)
+    media_mon.start()
+
+    copilot_watcher = CopilotTelemetryWatcher(copilot_telemetry_dir) if copilot_enabled else None
+    if copilot_watcher is not None:
+        copilot_watcher.prime_baseline()
+
+    log(f"Watching ChatGPT Skydive DB: {db_path or '(not found yet, will keep checking)'}")
+    log(
+        f"ChatGPT output root: {out_dir} | sd.sh={sd_sh_path} "
+        f"(media={not args.no_sd_media}, all={not args.no_sd_all}, bpf_no_sudo={_bpf_writable()}) "
+        f"| display={args.display} | mic={not args.no_mic} | clicks={not args.no_clicks} "
+        f"| idle_timeout={args.idle_timeout}s"
+    )
+    if copilot_enabled:
+        log(
+            f"Watching CopilotSkydive telemetry: {copilot_telemetry_dir} "
+            f"-> output root: {copilot_out_dir} (prefix=copilot-auto-*)"
+        )
+
+    last_fp: tuple[float, int, float, int] | None = None
+    last_session_num = 0
+    last_item_created = 0.0
+    last_item_id = ""
+    last_session_activity = 0.0
+    if db_path is not None:
+        try:
+            baseline = query_db_state(db_path)
+            last_session_num = baseline["session_num"]
+            last_item_created = baseline["latest_item_created"]
+            last_item_id = baseline["latest_item_id"]
+            last_session_activity = baseline["session_activity"]
+            log(
+                f"ChatGPT baseline ready: session={last_session_num}, latest_item={last_item_id}, "
+                f"active_tasks={len(baseline['active_tasks'])}"
+            )
+        except Exception as exc:
+            log(f"WARN failed reading ChatGPT DB baseline: {exc}")
+
+    last_media_events, _, _ = media_mon.snapshot()
+
+    active_rec: RecordingSession | None = None
+    active_copilot_rec: CopilotRecordingSession | None = None
+    last_db_scan_mono = time.monotonic()
+
+    try:
+        while not stop_requested:
+            now_mono = time.monotonic()
+
+            # ------------------------------------------------------------------
+            # A. ChatGPT Skydive watcher (Media log stream + SQLite DB)
+            # ------------------------------------------------------------------
+            media_events, media_active_mono, media_stop_mono = media_mon.snapshot()
+            media_triggered = media_events > last_media_events
+            if media_triggered:
+                last_media_events = media_events
+                if active_rec is None:
+                    if active_copilot_rec is not None:
+                        log("WARN ChatGPT Skydive triggered while CopilotSkydive recording is active; skipping overlapping screencapture")
+                    else:
+                        active_rec = RecordingSession(
+                            session_num=last_session_num + 1,
+                            out_root=out_dir,
+                            display=args.display,
+                            with_mic=not args.no_mic,
+                            show_clicks=not args.no_clicks,
+                            notify_enabled=not args.no_notify,
+                            sd_sh_path=sd_sh_path,
+                            enable_sd_media=not args.no_sd_media,
+                            enable_sd_all=not args.no_sd_all,
+                            trigger_source="media_stream",
+                        )
+                        active_rec.start()
+                else:
+                    active_rec.touch()
+
+            if db_path is None and (now_mono - last_db_scan_mono) >= 5.0:
+                last_db_scan_mono = now_mono
+                found = find_latest_db()
+                if found is not None:
+                    db_path = found
+                    try:
+                        baseline = query_db_state(db_path)
+                        last_session_num = baseline["session_num"]
+                        last_item_created = baseline["latest_item_created"]
+                        last_item_id = baseline["latest_item_id"]
+                        last_session_activity = baseline["session_activity"]
+                        log(f"Discovered ChatGPT Skydive DB: {db_path} (session={last_session_num})")
+                    except Exception:
+                        pass
+
+            if db_path is not None:
+                fp: tuple[float, int, float, int] | None = None
+                try:
+                    fp = db_fingerprint(db_path)
+                except FileNotFoundError:
+                    db_path = find_latest_db()
+                    last_fp = None
+
+                state: dict[str, Any] | None = None
+                if fp is not None and fp != last_fp:
+                    last_fp = fp
+                    try:
+                        state = query_db_state(db_path)
+                    except sqlite3.OperationalError:
+                        state = None
+
+                if state is not None:
+                    sess_num = state["session_num"]
+                    item_created = state["latest_item_created"]
+                    item_id = state["latest_item_id"]
+                    sess_act = state["session_activity"]
+                    has_active_task = len(state["active_tasks"]) > 0
+
+                    new_session = sess_num > last_session_num
+                    new_item = (item_created > last_item_created) or (
+                        item_id != last_item_id and item_created >= last_item_created
+                    )
+                    new_activity = sess_act > last_session_activity
+
+                    if new_session and active_rec is not None:
+                        if (
+                            active_rec.trigger_source == "media_stream"
+                            and active_rec.session_num == sess_num
+                        ):
+                            active_rec.touch()
+                        elif (time.time() - active_rec.started_epoch) > 10.0:
+                            active_rec.stop(db_path, reason="new_session_started")
+                            active_rec = None
+                        else:
+                            active_rec.session_num = sess_num
+                            active_rec.touch()
+
+                    if new_session or new_item or new_activity or has_active_task:
+                        if active_rec is None:
+                            if active_copilot_rec is not None:
+                                log("WARN ChatGPT Skydive DB activity while CopilotSkydive recording is active; skipping overlapping screencapture")
+                            else:
+                                active_rec = RecordingSession(
+                                    session_num=sess_num,
+                                    out_root=out_dir,
+                                    display=args.display,
+                                    with_mic=not args.no_mic,
+                                    show_clicks=not args.no_clicks,
+                                    notify_enabled=not args.no_notify,
+                                    sd_sh_path=sd_sh_path,
+                                    enable_sd_media=not args.no_sd_media,
+                                    enable_sd_all=not args.no_sd_all,
+                                    trigger_source="sqlite_db",
+                                )
+                                active_rec.start()
+                        else:
+                            active_rec.touch()
+
+                    last_session_num = max(last_session_num, sess_num)
+                    if item_created >= last_item_created:
+                        last_item_created = item_created
+                        last_item_id = item_id
+                    last_session_activity = max(last_session_activity, sess_act)
+
+            if active_rec is not None:
+                idle_sec = time.monotonic() - active_rec.last_activity_mono
+                stream_explicitly_stopped = (
+                    media_stop_mono > 0
+                    and media_stop_mono >= media_active_mono
+                    and (time.monotonic() - media_stop_mono) >= 1.5
+                    and idle_sec >= 1.5
+                )
+                if not active_rec.is_alive():
+                    active_rec.stop(db_path, reason="recorder_exited_early")
+                    active_rec = None
+                elif idle_sec >= args.idle_timeout or stream_explicitly_stopped:
+                    still_active = False
+                    if db_path is not None:
+                        try:
+                            cur_state = query_db_state(db_path)
+                            still_active = len(cur_state["active_tasks"]) > 0
+                            if (
+                                cur_state["latest_item_created"] > last_item_created
+                                or still_active
+                            ):
+                                active_rec.touch()
+                                last_item_created = max(
+                                    last_item_created, cur_state["latest_item_created"]
+                                )
+                        except Exception:
+                            pass
+                    if not still_active:
+                        now_idle = time.monotonic() - active_rec.last_activity_mono
+                        if stream_explicitly_stopped and now_idle >= 1.5:
+                            active_rec.stop(db_path, reason="media_stream_stopped")
+                            active_rec = None
+                        elif now_idle >= args.idle_timeout:
+                            active_rec.stop(db_path, reason="session_idle")
+                            active_rec = None
+
+            # ------------------------------------------------------------------
+            # B. CopilotSkydive watcher (Telemetry JSONL tail -> separate out dir)
+            # ------------------------------------------------------------------
+            if copilot_watcher is not None:
+                new_events = copilot_watcher.poll_new_events()
+                for _path, raw_line, evt in new_events:
+                    name = str(evt.get("name") or "")
+                    sid = str(evt.get("sid") or "copilot")
+                    if active_copilot_rec is None:
+                        if name in COPILOT_START_EVENTS or name in ("tool.call", "assistant.first_token"):
+                            if active_rec is not None:
+                                log("WARN CopilotSkydive triggered while ChatGPT Skydive recording is active; skipping overlapping screencapture")
+                            else:
+                                active_copilot_rec = CopilotRecordingSession(
+                                    sid=sid,
+                                    out_root=copilot_out_dir,
+                                    telemetry_dir=copilot_telemetry_dir,
+                                    display=args.display,
+                                    with_mic=not args.no_mic,
+                                    show_clicks=not args.no_clicks,
+                                    notify_enabled=not args.no_notify,
+                                    trigger_source=f"copilot_telemetry:{name}",
+                                )
+                                active_copilot_rec.start()
+                                active_copilot_rec.record_event(raw_line, evt)
+                    else:
+                        active_copilot_rec.record_event(raw_line, evt)
+
+                if active_copilot_rec is not None:
+                    c_idle = time.monotonic() - active_copilot_rec.last_activity_mono
+                    turn_ended_grace = (
+                        not active_copilot_rec.turn_active
+                        and not active_copilot_rec.voice_active
+                        and active_copilot_rec.last_turn_end_mono > 0
+                        and (time.monotonic() - active_copilot_rec.last_turn_end_mono) >= args.copilot_stop_grace
+                    )
+                    if not active_copilot_rec.is_alive():
+                        active_copilot_rec.stop(reason="recorder_exited_early")
+                        active_copilot_rec = None
+                    elif turn_ended_grace:
+                        active_copilot_rec.stop(reason="turn_ended")
+                        active_copilot_rec = None
+                    elif c_idle >= max(args.idle_timeout, 15.0) and not active_copilot_rec.voice_active:
+                        # Allow longer idle during model thinking (~15s min) if turn.end hasn't fired yet
+                        if not _copilot_skydive_running():
+                            active_copilot_rec.stop(reason="copilot_process_exited")
+                            active_copilot_rec = None
+                        elif not active_copilot_rec.turn_active or c_idle >= max(args.idle_timeout * 6.0, 45.0):
+                            active_copilot_rec.stop(reason="session_idle")
+                            active_copilot_rec = None
+
+            time.sleep(args.poll_interval)
+    finally:
+        media_mon.stop()
+        if active_rec is not None:
+            active_rec.stop(db_path, reason="daemon_shutdown")
+        if active_copilot_rec is not None:
+            active_copilot_rec.stop(reason="daemon_shutdown")
+        if PID_FILE.exists():
+            try:
+                if PID_FILE.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                    PID_FILE.unlink()
+            except Exception:
+                pass
+    return 0
+
+
+def read_running_pid() -> int | None:
+    if not PID_FILE.exists():
+        return None
+    try:
+        pid = int(PID_FILE.read_text(encoding="utf-8").strip())
+        os.kill(pid, 0)
+        return pid
+    except Exception:
+        return None
+
+
+def cmd_status(_args: argparse.Namespace) -> int:
+    pid = read_running_pid()
+    db_path = find_latest_db()
+    if pid:
+        print(f"RUNNING (pid={pid})")
+    else:
+        print("STOPPED")
+    print(f"ChatGPT DB: {db_path}")
+    print(f"ChatGPT output dir: {DEFAULT_OUT_DIR}")
+    print(f"Copilot telemetry dir: {DEFAULT_COPILOT_TELEMETRY_DIR}")
+    print(f"Copilot output dir: {DEFAULT_COPILOT_OUT_DIR} (prefix=copilot-auto-*)")
+    print(f"CopilotSkydive running: {'yes' if _copilot_skydive_running() else 'no'}")
+    print(f"Log file: {LOG_FILE}")
+    return 0
+
+
+def cmd_stop(_args: argparse.Namespace) -> int:
+    pid = read_running_pid()
+    if not pid:
+        print("Not running.")
+        return 0
+    os.kill(pid, signal.SIGTERM)
+    for _ in range(30):
+        time.sleep(0.2)
+        if read_running_pid() is None:
+            print(f"Stopped pid={pid}.")
+            return 0
+    print(f"Sent SIGTERM to pid={pid}, still exiting.")
+    return 0
+
+
+def cmd_start(args: argparse.Namespace) -> int:
+    pid = read_running_pid()
+    if pid:
+        print(f"Already running (pid={pid}).")
+        return 0
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        sys.executable,
+        os.path.abspath(__file__),
+        "watch",
+        "--out-dir",
+        args.out_dir,
+        "--copilot-out-dir",
+        args.copilot_out_dir,
+        "--copilot-telemetry-dir",
+        args.copilot_telemetry_dir,
+        "--copilot-stop-grace",
+        str(args.copilot_stop_grace),
+        "--display",
+        str(args.display),
+        "--idle-timeout",
+        str(args.idle_timeout),
+        "--poll-interval",
+        str(args.poll_interval),
+    ]
+    if args.no_mic:
+        cmd.append("--no-mic")
+    if args.no_clicks:
+        cmd.append("--no-clicks")
+    if args.no_notify:
+        cmd.append("--no-notify")
+    if args.no_sd_media:
+        cmd.append("--no-sd-media")
+    if args.no_sd_all:
+        cmd.append("--no-sd-all")
+    if args.no_log_trigger:
+        cmd.append("--no-log-trigger")
+    if args.no_copilot:
+        cmd.append("--no-copilot")
+    if args.sd_sh:
+        cmd.extend(["--sd-sh", args.sd_sh])
+    if args.db:
+        cmd.extend(["--db", args.db])
+
+    with open(LOG_FILE, "a", encoding="utf-8") as logf:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=logf,
+            stderr=logf,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    time.sleep(0.4)
+    print(f"Started skydive-auto-record (pid={proc.pid})")
+    print(f"ChatGPT output dir -> {os.path.expanduser(args.out_dir)}")
+    if not args.no_copilot:
+        print(f"Copilot output dir -> {os.path.expanduser(args.copilot_out_dir)} (prefix=copilot-auto-*)")
+        print(f"Copilot telemetry  -> {os.path.expanduser(args.copilot_telemetry_dir)}")
+    print(f"sd.sh              -> {os.path.expanduser(args.sd_sh)}")
+    print(f"Logs               -> {LOG_FILE}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="skydive-auto-record",
+        description="Auto-record screen + mic + telemetry whenever ChatGPT Skydive or Copilot Skydive interacts.",
+    )
+    sub = p.add_subparsers(dest="subcmd")
+
+    def add_watch_flags(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument("--out-dir", default=DEFAULT_OUT_DIR, help="Output root directory for ChatGPT Skydive")
+        sp.add_argument(
+            "--copilot-out-dir",
+            default=DEFAULT_COPILOT_OUT_DIR,
+            help="Output root directory for CopilotSkydive (prefix=copilot-auto-*)",
+        )
+        sp.add_argument(
+            "--copilot-telemetry-dir",
+            default=DEFAULT_COPILOT_TELEMETRY_DIR,
+            help="Directory containing CopilotSkydive events-*.jsonl and frames-*",
+        )
+        sp.add_argument(
+            "--copilot-stop-grace",
+            type=float,
+            default=2.5,
+            help="Seconds to keep recording after CopilotSkydive turn.end before stopping",
+        )
+        sp.add_argument("--no-copilot", action="store_true", help="Disable CopilotSkydive watcher")
+        sp.add_argument("--sd-sh", default=DEFAULT_SD_SH, help="Path to sd.sh")
+        sp.add_argument("--display", type=int, default=1, help="Display number (1 = main display)")
+        sp.add_argument("--idle-timeout", type=float, default=5.0, help="Idle seconds before stopping capture")
+        sp.add_argument("--poll-interval", type=float, default=0.25, help="Poll interval in seconds")
+        sp.add_argument("--no-mic", action="store_true", help="Disable microphone audio capture")
+        sp.add_argument("--no-clicks", action="store_true", help="Disable click ripple visualization")
+        sp.add_argument("--no-notify", action="store_true", help="Disable macOS notification banner")
+        sp.add_argument("--no-sd-media", action="store_true", help="Do not launch sd.sh media")
+        sp.add_argument("--no-sd-all", action="store_true", help="Do not launch sd.sh all")
+        sp.add_argument("--no-log-trigger", action="store_true", help="Disable ReplayKit/VCP log stream trigger")
+        sp.add_argument("--db", default="", help="Explicit path to Skydive primary.sqlite3")
+
+    sp_watch = sub.add_parser("watch", help="Run watcher in foreground")
+    add_watch_flags(sp_watch)
+
+    sp_start = sub.add_parser("start", help="Start background watcher daemon")
+    add_watch_flags(sp_start)
+
+    sub.add_parser("stop", help="Stop background watcher daemon")
+    sub.add_parser("status", help="Show daemon status")
+    return p
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    if args.subcmd == "watch":
+        return run_watcher(args)
+    if args.subcmd == "start":
+        return cmd_start(args)
+    if args.subcmd == "stop":
+        return cmd_stop(args)
+    if args.subcmd == "status":
+        return cmd_status(args)
+    parser.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
