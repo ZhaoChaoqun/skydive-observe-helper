@@ -1,6 +1,6 @@
 # skydive-observe-helper
 
-Non-invasive macOS observation, auto screen-recording, telemetry slicing, and network-capture helper suite for **Copilot Skydive** and **ChatGPT Skydive**.
+Non-invasive macOS & Windows observation, auto screen-recording, telemetry slicing, and network-capture helper suite for **Copilot Skydive** and **ChatGPT Skydive**.
 
 Everything runs locally and read-only — it never injects into or modifies either client binary.
 
@@ -9,7 +9,12 @@ Everything runs locally and read-only — it never injects into or modifies eith
 ```text
 skydive-observe-helper/
 ├── bin/
-│   └── skydive-auto-record         # Background auto-recorder daemon for Copilot Skydive & ChatGPT Skydive
+│   └── skydive-auto-record         # macOS background auto-recorder daemon for Copilot Skydive & ChatGPT Skydive
+├── windows/
+│   ├── SkydiveObserveWindows.slnx  # Native Windows (.NET 10) solution (zero Python/ffmpeg dependency)
+│   ├── SkydiveAutoRecord/          # Native H.264/AAC MP4 auto-recorder daemon & frame extractor
+│   ├── SkydiveAutoRecord.Tests/    # Unit + live Media Foundation H.264 encode/decode test suite
+│   └── install.ps1                 # Release build, install to %LOCALAPPDATA%\SkydiveObserveHelper\bin, shim in ~/.local/bin
 ├── skydive-observe/
 │   ├── sd.sh                       # CLI observer: nettop, CFNetwork HTTP, media encoder, SQLite DB, UDP/TLS pcap
 │   ├── sd_analyze.py               # Correlates net + HTTP + DB + probe + overlay into report.md & timeline.csv
@@ -80,6 +85,49 @@ make install-wireshark-profile
 ```bash
 make test
 ```
+
+## Windows Support (`windows/SkydiveAutoRecord`)
+
+A 100% native Windows 10/11 (ARM64 & x64) C# / .NET 10 port of `skydive-auto-record` with **zero external runtime dependencies** (no Python or ffmpeg required).
+
+- **Native H.264 + AAC MP4 Recording**: Captures the target display (PerMonitorV2 physical pixels, scaled to max width 1920 with even dimensions), renders the live OS cursor and optional left/right click highlight rings, optionally mixes shared-mode microphone audio (`winmm` WASAPI shared-mode), and encodes natively via Windows Media Foundation (`IMFSinkWriter`).
+- **Read-Only Telemetry Tail Trigger**: Tails `%LOCALAPPDATA%\CopilotSkydive\telemetry\events-*.jsonl` (supports both Windows `"event"` and macOS `"name"` schemas), seeks existing files to EOF on startup, handles multi-turn `voice_barge_in` / `new_turn` continuity, and finalizes the `.mp4` cleanly via Win32 named event (`Local\SkydiveAutoRecord_Stop_<pid>`).
+- **Built-In Frame Extractor**: `extract-frames` decodes H.264 `.mp4` clips directly via Media Foundation (`IMFSourceReader`) + WIC (`BitmapEncoder`) to JPEG/PNG frames with zero ffmpeg dependency.
+
+### Build, Test & Install (Windows PowerShell)
+
+```powershell
+# Build Release & run unit + live Media Foundation H.264 encode/decode tests
+dotnet build windows\SkydiveObserveWindows.slnx -c Release
+dotnet run --project windows\SkydiveAutoRecord.Tests\SkydiveAutoRecord.Tests.csproj -c Release
+
+# Install to %LOCALAPPDATA%\SkydiveObserveHelper\bin and add %USERPROFILE%\.local\bin\skydive-auto-record.cmd
+.\windows\install.ps1
+```
+
+### CLI Usage (Windows)
+
+```powershell
+skydive-auto-record start                   # Start detached background auto-recorder daemon
+skydive-auto-record status                  # Check daemon PID, Skydive.Windows status & active session
+skydive-auto-record stop                    # Gracefully finalize active MP4 and stop daemon
+skydive-auto-record watch                   # Run telemetry watcher in foreground (Ctrl+C to stop cleanly)
+skydive-auto-record record --seconds 5 --out clip.mp4 --display 1 --fps 15
+skydive-auto-record extract-frames clip.mp4 --out frames --every 1.0 --max 12
+```
+
+### Output Bundle Layout (Windows)
+
+Archives land in `%USERPROFILE%\Desktop\copilot-skydive-logs\copilot-auto-<sid>-<YYYYMMDD-HHMMSS>\`:
+
+- `recording.mp4` — H.264 (+ optional AAC mic) screen recording with live cursor & click rings
+- `events.jsonl` — exact sliced raw telemetry lines for the session
+- `frames\` — matching `*.jpg` frames copied from `%LOCALAPPDATA%\CopilotSkydive\telemetry\frames-*-<sid>\`
+- `replay.html` — matching session replay HTML copied if present
+- `summary.meta.json` — structured session metadata & Windows metrics
+- `summary.md` — human-readable Markdown summary
+
+Daemon state and logs are stored in `%LOCALAPPDATA%\SkydiveObserveHelper\state\` (`daemon.pid`, `daemon.status.json`, `daemon.log`).
 
 ## Privacy & Security
 

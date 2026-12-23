@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="SkydiveAutoRecord\SkydiveAutoRecord.csproj" />
+  <Project Path="SkydiveAutoRecord.Tests\SkydiveAutoRecord.Tests.csproj" />
+</Solution>
