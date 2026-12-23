@@ -74,6 +74,37 @@ MEDIA_LOG_PREDICATE = (
 )
 
 
+def extract_deduplicated_prompts(events: list[dict[str, Any]]) -> list[str]:
+    """Extract user prompts from Copilot telemetry events without duplicating `turn.start` + `user.input` pairs."""
+    prompts: list[str] = []
+    seen_turn_keys: set[tuple[Any, Any, str]] = set()
+    prev_unindexed: tuple[str, str] | None = None
+
+    for e in events:
+        name = e.get("name")
+        if name not in ("turn.start", "user.input"):
+            continue
+        raw = e.get("prompt") if name == "turn.start" else (e.get("text") or e.get("prompt"))
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        turn = e.get("turn")
+        if turn is not None:
+            key = (e.get("sid"), turn, text)
+            if key in seen_turn_keys:
+                continue
+            seen_turn_keys.add(key)
+            prev_unindexed = None
+            prompts.append(text)
+        else:
+            if prev_unindexed is not None and prev_unindexed[1] == text and prev_unindexed[0] != name:
+                prev_unindexed = None
+                continue
+            prev_unindexed = (str(name), text)
+            prompts.append(text)
+    return prompts
+
+
 def now_str() -> str:
     return dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -540,12 +571,7 @@ class CopilotRecordingSession:
         copied_frames = self._copy_matching_frames()
         size_bytes = self.video_path.stat().st_size if self.video_path.exists() else 0
 
-        prompts = [
-            str(e.get("prompt") or e.get("text") or "")
-            for e in self.events
-            if e.get("name") in ("turn.start", "user.input")
-            and (e.get("prompt") or e.get("text"))
-        ]
+        prompts = extract_deduplicated_prompts(self.events)
         tool_calls = [e for e in self.events if e.get("name") == "tool.call"]
         parse_errors = [e for e in self.events if e.get("name") == "wire.parse_error"]
         raw_wires = [e for e in self.events if e.get("name") == "assistant.raw_wire"]

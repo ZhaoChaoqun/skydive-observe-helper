@@ -19,7 +19,8 @@ install-wireshark-profile:
 	@echo "Installed Wireshark profile -> $(WIRESHARK_PROFILE_DIR)"
 
 test:
-	python3 -m py_compile bin/skydive-auto-record skydive-observe/*.py skydive-trace/skydive_trace.py tests/make_synthetic_pcap.py
+	python3 -m py_compile bin/skydive-auto-record skydive-observe/*.py skydive-trace/skydive_trace.py tests/make_synthetic_pcap.py tests/test_auto_record.py
+	python3 -m unittest tests/test_auto_record.py
 	bash -n skydive-observe/sd.sh
 	python3 tests/make_synthetic_pcap.py /tmp/skydive-observe-helper-test.pcap
 	python3 skydive-observe/pcap_explain.py /tmp/skydive-observe-helper-test.pcap --local 10.18.200.22 >/dev/null
