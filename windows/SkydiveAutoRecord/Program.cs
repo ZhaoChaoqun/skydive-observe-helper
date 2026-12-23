@@ -135,6 +135,8 @@ internal static class Program
         psi.ArgumentList.Add(opts.StopGraceSec.ToString(CultureInfo.InvariantCulture));
         psi.ArgumentList.Add("--idle-timeout");
         psi.ArgumentList.Add(opts.IdleTimeoutSec.ToString(CultureInfo.InvariantCulture));
+        psi.ArgumentList.Add("--voice-idle-timeout");
+        psi.ArgumentList.Add(opts.VoiceIdleTimeoutSec.ToString(CultureInfo.InvariantCulture));
         psi.ArgumentList.Add("--max-turn-stall");
         psi.ArgumentList.Add(opts.MaxActiveTurnStallSec.ToString(CultureInfo.InvariantCulture));
         psi.ArgumentList.Add("--poll-interval");
@@ -172,7 +174,9 @@ internal static class Program
         Console.WriteLine($"Started skydive-auto-record (pid={finalPid})");
         Console.WriteLine($"Copilot output dir -> {Path.GetFullPath(opts.OutDir)} (prefix=copilot-auto-*)");
         Console.WriteLine($"Copilot telemetry  -> {Path.GetFullPath(opts.TelemetryDir)}");
-        Console.WriteLine($"Capture settings   -> display={opts.Display}, fps={opts.Fps}, mic={opts.WithMic}, clicks={opts.ShowClicks}, stop_grace={opts.StopGraceSec}s");
+        Console.WriteLine(string.Create(
+            CultureInfo.InvariantCulture,
+            $"Capture settings   -> display={opts.Display}, fps={opts.Fps}, mic={opts.WithMic}, clicks={opts.ShowClicks}, poll={opts.PollIntervalSec:0.##}s, stop_grace={opts.StopGraceSec:0.##}s, voice_idle_timeout={opts.VoiceIdleTimeoutSec:0.##}s"));
         Console.WriteLine($"Logs               -> {Path.GetFullPath(logFile)}");
         return 0;
     }
@@ -233,8 +237,10 @@ internal static class Program
         {
             Console.WriteLine(snapshot.ActiveRecording
                 ? $"Active recording:      YES (sid={snapshot.ActiveSid} -> {snapshot.ActiveBundleDir})"
-                : "Active recording:      idle (waiting for turn.start)");
-            Console.WriteLine($"Capture config:        display={snapshot.Display}, fps={snapshot.Fps}, mic={snapshot.WithMic}, clicks={snapshot.ShowClicks}, sessions={snapshot.SessionsCompleted}");
+                : "Active recording:      idle (waiting for voice_session_started / turn.start)");
+            Console.WriteLine(string.Create(
+                CultureInfo.InvariantCulture,
+                $"Capture config:        display={snapshot.Display}, fps={snapshot.Fps}, mic={snapshot.WithMic}, clicks={snapshot.ShowClicks}, poll={snapshot.PollIntervalSec:0.##}s, voice_idle_timeout={snapshot.VoiceIdleTimeoutSec:0.##}s, sessions={snapshot.SessionsCompleted}"));
         }
 
         Console.WriteLine($"Log file:              {DaemonControl.LogFilePath(stateDir)}");
@@ -276,6 +282,10 @@ internal static class Program
         };
         AppDomain.CurrentDomain.ProcessExit += processExitHandler;
 
+        // Keep Media Foundation platform warm for the daemon lifetime so IMFSinkWriter startup
+        // skips cold MFStartup overhead when voice_session_started / turn.start fires.
+        using var mfSession = MediaFoundationSession.Acquire();
+
         var watcher = new TelemetryWatcher(opts.TelemetryDir);
         watcher.PrimeBaseline();
 
@@ -290,13 +300,28 @@ internal static class Program
         DaemonLogger.Info(
             $"Watching CopilotSkydive telemetry: {Path.GetFullPath(opts.TelemetryDir)} " +
             $"-> output root: {Path.GetFullPath(opts.OutDir)} (prefix=copilot-auto-*)");
-        DaemonLogger.Info(
+        DaemonLogger.Info(string.Create(
+            CultureInfo.InvariantCulture,
             $"Capture settings: display={displayDesc} | fps={opts.Fps} | mic={opts.WithMic} | clicks={opts.ShowClicks} " +
-            $"| stop_grace={opts.StopGraceSec}s | idle_timeout={opts.IdleTimeoutSec}s | max_turn_stall={opts.MaxActiveTurnStallSec}s " +
-            $"| poll={opts.PollIntervalSec}s | pid={myPid}");
+            $"| stop_grace={opts.StopGraceSec:0.##}s | idle_timeout={opts.IdleTimeoutSec:0.##}s | voice_idle_timeout={opts.VoiceIdleTimeoutSec:0.##}s " +
+            $"| max_turn_stall={opts.MaxActiveTurnStallSec:0.##}s | poll={opts.PollIntervalSec:0.##}s | pid={myPid}"));
 
         RecordingBundleSession? activeSession = null;
+        bool sessionAppWasRunning = false;
+        bool cachedAppRunning = false;
+        long lastAppCheckTick = 0;
         int sessionsCompleted = 0;
+
+        bool IsCopilotAppRunningCached(bool forceRefresh = false)
+        {
+            long nowTick = Stopwatch.GetTimestamp();
+            if (forceRefresh || lastAppCheckTick == 0 || Stopwatch.GetElapsedTime(lastAppCheckTick, nowTick).TotalSeconds >= 1.0)
+            {
+                cachedAppRunning = DaemonControl.GetRunningCopilotSkydivePids().Length > 0;
+                lastAppCheckTick = nowTick;
+            }
+            return cachedAppRunning;
+        }
 
         void PublishStatus()
         {
@@ -313,11 +338,13 @@ internal static class Program
                 ActiveRecording: activeSession is not null,
                 ActiveSid: activeSession?.Sid,
                 ActiveBundleDir: activeSession?.BundleDir,
-                SessionsCompleted: sessionsCompleted), opts.StateDir);
+                SessionsCompleted: sessionsCompleted,
+                PollIntervalSec: opts.PollIntervalSec,
+                VoiceIdleTimeoutSec: opts.VoiceIdleTimeoutSec), opts.StateDir);
         }
 
         PublishStatus();
-        int pollMs = Math.Max(50, (int)Math.Round(opts.PollIntervalSec * 1000.0));
+        int pollMs = Math.Max(25, (int)Math.Round(opts.PollIntervalSec * 1000.0));
         long lastStatusTick = Stopwatch.GetTimestamp();
 
         try
@@ -344,12 +371,14 @@ internal static class Program
                                     triggerSource: $"copilot_telemetry:{evt.EventName}");
                                 activeSession.Start();
                                 activeSession.RecordEvent(evt);
+                                sessionAppWasRunning = IsCopilotAppRunningCached(forceRefresh: true);
                                 PublishStatus();
                             }
                             catch (Exception ex)
                             {
                                 DaemonLogger.Warn($"Failed starting recording session: {ex.Message}");
                                 activeSession = null;
+                                sessionAppWasRunning = false;
                             }
                         }
                     }
@@ -361,42 +390,26 @@ internal static class Program
 
                 if (activeSession is not null)
                 {
-                    double idleSec = activeSession.IdleSeconds;
-                    bool turnGraceExpired =
-                        activeSession.HasTurnEnded &&
-                        activeSession.SecondsSinceTurnEnd >= opts.StopGraceSec;
+                    if (!sessionAppWasRunning && IsCopilotAppRunningCached())
+                    {
+                        sessionAppWasRunning = true;
+                    }
 
-                    if (!activeSession.IsRecorderAlive)
+                    string? stopReason = activeSession.EvaluateStopReason(
+                        stopGraceSec: opts.StopGraceSec,
+                        idleTimeoutSec: opts.IdleTimeoutSec,
+                        voiceIdleTimeoutSec: opts.VoiceIdleTimeoutSec,
+                        maxActiveTurnStallSec: opts.MaxActiveTurnStallSec,
+                        isCopilotAppRunning: () => IsCopilotAppRunningCached(),
+                        appWasRunningAtStart: sessionAppWasRunning);
+
+                    if (stopReason is not null)
                     {
-                        activeSession.Stop("recorder_exited_early");
+                        activeSession.Stop(stopReason);
                         activeSession = null;
+                        sessionAppWasRunning = false;
                         sessionsCompleted++;
                         PublishStatus();
-                    }
-                    else if (turnGraceExpired)
-                    {
-                        activeSession.Stop("turn_ended");
-                        activeSession = null;
-                        sessionsCompleted++;
-                        PublishStatus();
-                    }
-                    else if (idleSec >= opts.IdleTimeoutSec && !activeSession.VoiceActive)
-                    {
-                        bool appRunning = DaemonControl.GetRunningCopilotSkydivePids().Length > 0;
-                        if (!appRunning)
-                        {
-                            activeSession.Stop("copilot_process_exited");
-                            activeSession = null;
-                            sessionsCompleted++;
-                            PublishStatus();
-                        }
-                        else if (!activeSession.TurnActive || idleSec >= opts.MaxActiveTurnStallSec)
-                        {
-                            activeSession.Stop("session_idle");
-                            activeSession = null;
-                            sessionsCompleted++;
-                            PublishStatus();
-                        }
                     }
                 }
 
@@ -435,6 +448,7 @@ internal static class Program
 
     private static int RunRecord(RecordOptions opts)
     {
+        using var mfSession = MediaFoundationSession.Acquire();
         string outPath = Path.GetFullPath(opts.OutPath);
         Console.WriteLine(string.Create(
             CultureInfo.InvariantCulture,
@@ -484,6 +498,7 @@ internal static class Program
 
     private static async Task<int> RunExtractFramesAsync(ExtractFramesOptions opts)
     {
+        using var mfSession = MediaFoundationSession.Acquire();
         VideoExtractionResult res = await VideoFrameExtractor.ExtractFramesAsync(
             videoPath: opts.VideoPath,
             outputDir: opts.OutDir,
@@ -524,8 +539,9 @@ internal static class Program
               --fps N                                       Capture framerate 1..60 (default: 15)
               --copilot-stop-grace SEC                      Seconds after turn.done before stopping (default: 8.0)
               --idle-timeout SEC                            Idle timeout in seconds (default: 15.0)
+              --voice-idle-timeout SEC                      Idle timeout while voice mic session is open (default: 65.0)
               --max-turn-stall SEC                          Max active-turn stall seconds (default: 60.0)
-              --poll-interval SEC                           JSONL poll interval in seconds (default: 0.25)
+              --poll-interval SEC                           JSONL poll interval in seconds (default: 0.10)
               --no-clicks / --show-clicks                   Disable / enable click highlight rings (default: on)
               --no-mic / --with-mic                         Disable / enable shared-mode mic audio (default: on)
 

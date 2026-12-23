@@ -32,6 +32,8 @@ internal sealed record RecordingSessionSummary(
 /// </summary>
 internal sealed class RecordingBundleSession
 {
+    public const double DefaultVoiceStopGraceSec = 3.0;
+
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
     private static readonly JsonSerializerOptions PrettyJsonOptions = new()
     {
@@ -47,11 +49,13 @@ internal sealed class RecordingBundleSession
     private readonly bool _showClicks;
     private readonly string _triggerSource;
     private readonly Func<string, ScreenVideoRecorder?>? _recorderFactory;
+    private readonly Func<double> _monoSec;
 
     private readonly DateTimeOffset _startedAt;
-    private readonly long _startTick;
-    private long _lastActivityTick;
-    private long _lastTurnEndTick;
+    private readonly double _startMonoSec;
+    private double _lastActivityMonoSec;
+    private double? _lastTurnEndMonoSec;
+    private double? _voiceStoppedMonoSec;
     private ScreenVideoRecorder? _recorder;
 
     private readonly List<string> _rawEventLines = [];
@@ -67,7 +71,8 @@ internal sealed class RecordingBundleSession
         bool withMic,
         bool showClicks,
         string triggerSource,
-        Func<string, ScreenVideoRecorder?>? recorderFactory = null)
+        Func<string, ScreenVideoRecorder?>? recorderFactory = null,
+        Func<double>? monoSecondsProvider = null)
     {
         Sid = string.IsNullOrWhiteSpace(sid) ? "copilot" : sid;
         _outRoot = Path.GetFullPath(outRoot);
@@ -78,12 +83,14 @@ internal sealed class RecordingBundleSession
         _showClicks = showClicks;
         _triggerSource = triggerSource;
         _recorderFactory = recorderFactory;
+        _monoSec = monoSecondsProvider ?? DefaultMonoSeconds;
 
         _startedAt = DateTimeOffset.Now;
-        _startTick = Stopwatch.GetTimestamp();
-        _lastActivityTick = _startTick;
-        _lastTurnEndTick = 0;
-        TurnActive = true;
+        _startMonoSec = _monoSec();
+        _lastActivityMonoSec = _startMonoSec;
+        _lastTurnEndMonoSec = null;
+        _voiceStoppedMonoSec = null;
+        TurnActive = false;
         VoiceActive = false;
 
         string safeSid = SanitizeSid(Sid);
@@ -99,6 +106,9 @@ internal sealed class RecordingBundleSession
         _seenSids.Add(Sid);
     }
 
+    private static double DefaultMonoSeconds() =>
+        Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
+
     public string Sid { get; }
     public string Slug { get; }
     public string BundleDir { get; }
@@ -112,11 +122,15 @@ internal sealed class RecordingBundleSession
     public bool TurnActive { get; private set; }
     public bool VoiceActive { get; private set; }
 
-    public double IdleSeconds => Stopwatch.GetElapsedTime(_lastActivityTick).TotalSeconds;
-    public double SecondsSinceTurnEnd => _lastTurnEndTick > 0
-        ? Stopwatch.GetElapsedTime(_lastTurnEndTick).TotalSeconds
+    public double IdleSeconds => Math.Max(0.0, _monoSec() - _lastActivityMonoSec);
+    public double SecondsSinceTurnEnd => _lastTurnEndMonoSec is { } t
+        ? Math.Max(0.0, _monoSec() - t)
         : 0.0;
-    public bool HasTurnEnded => _lastTurnEndTick > 0 && !TurnActive && !VoiceActive;
+    public double SecondsSinceVoiceStop => _voiceStoppedMonoSec is { } t
+        ? Math.Max(0.0, _monoSec() - t)
+        : 0.0;
+    public bool HasTurnEnded => _lastTurnEndMonoSec.HasValue && !TurnActive && !VoiceActive;
+    public bool HasVoiceStopped => _voiceStoppedMonoSec.HasValue && !TurnActive && !VoiceActive;
 
     public bool IsRecorderAlive => _recorder is null || _recorder.IsAlive;
 
@@ -142,35 +156,48 @@ internal sealed class RecordingBundleSession
         if (!string.IsNullOrWhiteSpace(evt.SessionId))
             _seenSids.Add(evt.SessionId);
 
-        long nowTick = Stopwatch.GetTimestamp();
+        double nowSec = _monoSec();
         string name = evt.EventName;
 
         if (TelemetryClassifier.IsActivityKeepAlive(name))
         {
-            _lastActivityTick = nowTick;
+            _lastActivityMonoSec = nowSec;
         }
 
         if (name == "voice_session_started")
         {
             VoiceActive = true;
-            TurnActive = true;
-            _lastTurnEndTick = 0;
+            _lastTurnEndMonoSec = null;
+            _voiceStoppedMonoSec = null;
         }
         else if (name == "voice_session_stopped")
         {
             VoiceActive = false;
-            TurnActive = false;
-            _lastTurnEndTick = nowTick;
-            _lastActivityTick = nowTick;
+            _lastActivityMonoSec = nowSec;
+            if (!TurnActive)
+            {
+                // No active agent turn: clear any stale prior turn-end timestamp and
+                // stop cleanly ~3s after voice_session_stopped.
+                _lastTurnEndMonoSec = null;
+                _voiceStoppedMonoSec = nowSec;
+            }
         }
-        else if (name is "turn.start" or "user.input" or "voice.prefetch_frame")
+        else if (name is "voice.speech_started" or "voice.prefetch_frame")
+        {
+            // User began speaking: cancel any pending post-turn/post-voice stop grace
+            // without marking an agent turn active before turn.start arrives.
+            _lastTurnEndMonoSec = null;
+            _voiceStoppedMonoSec = null;
+        }
+        else if (name is "turn.start" or "user.input" or "model.turn" or "tool.exec" or "tool.call" or "assistant.first_token")
         {
             TurnActive = true;
-            _lastTurnEndTick = 0;
+            _lastTurnEndMonoSec = null;
+            _voiceStoppedMonoSec = null;
         }
         else if (TelemetryClassifier.IsTurnEndSignal(name))
         {
-            _lastActivityTick = nowTick;
+            _lastActivityMonoSec = nowSec;
             bool isContinuationInterrupt =
                 TelemetryClassifier.IsContinuationInterruptReason(evt.Reason) ||
                 TelemetryClassifier.IsContinuationInterruptReason(evt.StopReason);
@@ -179,20 +206,72 @@ internal sealed class RecordingBundleSession
             {
                 // User barged in or immediately started a follow-up turn; keep session hot!
                 TurnActive = true;
-                _lastTurnEndTick = 0;
+                _lastTurnEndMonoSec = null;
+                _voiceStoppedMonoSec = null;
             }
             else
             {
                 TurnActive = false;
-                _lastTurnEndTick = nowTick;
+                _lastTurnEndMonoSec = nowSec;
+                _voiceStoppedMonoSec = null;
             }
         }
+    }
+
+    public string? EvaluateStopReason(
+        double stopGraceSec,
+        double idleTimeoutSec,
+        double voiceIdleTimeoutSec,
+        double maxActiveTurnStallSec,
+        Func<bool> isCopilotAppRunning,
+        bool appWasRunningAtStart = false,
+        double voiceStopGraceSec = DefaultVoiceStopGraceSec)
+    {
+        if (!IsRecorderAlive)
+            return "recorder_exited_early";
+
+        if (HasTurnEnded && SecondsSinceTurnEnd >= stopGraceSec)
+            return "turn_ended";
+
+        if (HasVoiceStopped && SecondsSinceVoiceStop >= Math.Min(voiceStopGraceSec, stopGraceSec))
+            return "voice_session_stopped";
+
+        double idleSec = IdleSeconds;
+
+        if (VoiceActive)
+        {
+            // Even while mic is open, detect if Skydive.Windows exited so recording never hangs.
+            if ((appWasRunningAtStart && idleSec >= 1.5) || idleSec >= idleTimeoutSec)
+            {
+                if (!isCopilotAppRunning())
+                    return "copilot_process_exited";
+            }
+
+            if (idleSec >= voiceIdleTimeoutSec)
+                return "voice_idle_timeout";
+
+            return null;
+        }
+
+        if (appWasRunningAtStart && idleSec >= 1.5 && !isCopilotAppRunning())
+            return "copilot_process_exited";
+
+        if (idleSec >= idleTimeoutSec)
+        {
+            if (!isCopilotAppRunning())
+                return "copilot_process_exited";
+
+            if (!TurnActive || idleSec >= maxActiveTurnStallSec)
+                return "session_idle";
+        }
+
+        return null;
     }
 
     public RecordingSessionSummary Stop(string reason)
     {
         DateTimeOffset endedAt = DateTimeOffset.Now;
-        double durationSec = Math.Max(0.0, Stopwatch.GetElapsedTime(_startTick).TotalSeconds);
+        double durationSec = Math.Max(0.0, _monoSec() - _startMonoSec);
 
         RecorderStopResult? recResult = null;
         if (_recorder is not null)
@@ -251,8 +330,12 @@ internal sealed class RecordingBundleSession
                 wireParseErrorCount++;
             if (e.EventName is "model.turn" or "assistant.raw_wire")
                 modelTurnCount++;
-            if (!string.IsNullOrWhiteSpace(e.AppName))
-                frontmostApps.Add(e.AppName);
+
+            string? appName = !string.IsNullOrWhiteSpace(e.AppName)
+                ? e.AppName.Trim()
+                : ExtractAppNameFromRawLine(e.RawLine);
+            if (!string.IsNullOrWhiteSpace(appName))
+                frontmostApps.Add(appName);
         }
 
         int turnCount = Math.Max(turnStartCount, distinctTurns.Count);
@@ -463,6 +546,40 @@ internal sealed class RecordingBundleSession
         catch
         {
             return false;
+        }
+    }
+
+    private static string? ExtractAppNameFromRawLine(string rawLine)
+    {
+        if (string.IsNullOrWhiteSpace(rawLine))
+            return null;
+
+        try
+        {
+            using var doc = JsonDocument.Parse(rawLine);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                return null;
+
+            var root = doc.RootElement;
+            if (root.TryGetProperty("frontmost_app", out var fmEl) && fmEl.ValueKind == JsonValueKind.String)
+            {
+                string? fm = fmEl.GetString();
+                if (!string.IsNullOrWhiteSpace(fm))
+                    return fm.Trim();
+            }
+
+            if (root.TryGetProperty("app", out var appEl) && appEl.ValueKind == JsonValueKind.String)
+            {
+                string? app = appEl.GetString();
+                if (!string.IsNullOrWhiteSpace(app))
+                    return app.Trim();
+            }
+
+            return null;
+        }
+        catch (JsonException)
+        {
+            return null;
         }
     }
 

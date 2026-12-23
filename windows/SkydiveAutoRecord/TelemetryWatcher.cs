@@ -25,8 +25,9 @@ internal static class TelemetryClassifier
     {
         "turn.start",
         "user.input",
-        "voice.prefetch_frame",
         "voice_session_started",
+        "voice.speech_started",
+        "voice.prefetch_frame",
         "model.turn",
         "tool.exec",
         "tool.call",
@@ -247,14 +248,19 @@ internal sealed class TelemetryWatcher
             string eventName = GetString(root, "event") ?? GetString(root, "name") ?? string.Empty;
             string sid = GetString(root, "sid") ?? "copilot";
             int? turn = GetInt(root, "turn");
-            string? prompt = GetString(root, "user_input")
-                             ?? GetString(root, "prompt")
-                             ?? GetString(root, "text");
-            string? appName = GetString(root, "frontmost_app") ?? GetString(root, "app");
+            string? prompt = FirstNonWhiteSpace(
+                GetString(root, "user_input"),
+                GetString(root, "prompt"),
+                GetString(root, "text"));
+            string? appName = FirstNonBlankTrimmed(
+                GetString(root, "frontmost_app"),
+                GetString(root, "app"));
             string? reason = GetString(root, "reason");
             string? stopReason = GetString(root, "stop_reason");
             string? screenshot = GetString(root, "screenshot");
-            string? toolName = GetString(root, "tool") ?? GetString(root, "tool_name");
+            string? toolName = FirstNonBlankTrimmed(
+                GetString(root, "tool"),
+                GetString(root, "tool_name"));
             bool? fromVoice = GetBool(root, "from_voice");
             bool? completed = GetBool(root, "completed");
             bool? interrupted = GetBool(root, "interrupted");
@@ -265,8 +271,8 @@ internal sealed class TelemetryWatcher
                 EventName: eventName,
                 SessionId: string.IsNullOrWhiteSpace(sid) ? "copilot" : sid,
                 Turn: turn,
-                Prompt: string.IsNullOrWhiteSpace(prompt) ? null : prompt,
-                AppName: string.IsNullOrWhiteSpace(appName) ? null : appName,
+                Prompt: prompt,
+                AppName: appName,
                 Reason: reason,
                 StopReason: stopReason,
                 Screenshot: screenshot,
@@ -280,6 +286,26 @@ internal sealed class TelemetryWatcher
         {
             return false;
         }
+    }
+
+    private static string? FirstNonWhiteSpace(params string?[] candidates)
+    {
+        foreach (string? candidate in candidates)
+        {
+            if (!string.IsNullOrWhiteSpace(candidate))
+                return candidate;
+        }
+        return null;
+    }
+
+    private static string? FirstNonBlankTrimmed(params string?[] candidates)
+    {
+        foreach (string? candidate in candidates)
+        {
+            if (!string.IsNullOrWhiteSpace(candidate))
+                return candidate.Trim();
+        }
+        return null;
     }
 
     private static string? GetString(JsonElement obj, string propName)

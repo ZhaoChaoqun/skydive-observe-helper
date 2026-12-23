@@ -19,7 +19,9 @@ internal sealed record DaemonStatusSnapshot(
     bool ActiveRecording,
     string? ActiveSid,
     string? ActiveBundleDir,
-    int SessionsCompleted);
+    int SessionsCompleted,
+    double PollIntervalSec = 0.10,
+    double VoiceIdleTimeoutSec = 65.0);
 
 internal static class DaemonLogger
 {

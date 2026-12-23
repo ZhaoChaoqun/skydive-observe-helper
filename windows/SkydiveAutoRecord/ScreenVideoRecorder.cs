@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using static SkydiveAutoRecord.MediaFoundationInterop;
@@ -33,7 +34,7 @@ internal sealed class MfMp4Writer : IDisposable
     private uint _videoStreamIndex;
     private uint _audioStreamIndex;
     private bool _hasAudioStream;
-    private bool _mfStarted;
+    private MediaFoundationSession? _mfSession;
     private bool _finalized;
     private bool _disposed;
     private long _lastVideoSampleTime100ns = -1;
@@ -45,6 +46,7 @@ internal sealed class MfMp4Writer : IDisposable
     public int Fps { get; }
     public bool HasAudioStream => _hasAudioStream;
     public int VideoFramesWritten { get; private set; }
+    public long AudioBytesWritten { get; private set; }
     public string? InitWarning { get; private set; }
 
     public MfMp4Writer(string outputPath, int width, int height, int fps, bool enableAudio, int bitrateBps = 0)
@@ -69,8 +71,7 @@ internal sealed class MfMp4Writer : IDisposable
             ? bitrateBps
             : ComputeDefaultBitrate(width, height, fps);
 
-        ThrowIfFailed(MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET), "MFStartup");
-        _mfStarted = true;
+        _mfSession = MediaFoundationSession.Acquire();
 
         try
         {
@@ -304,6 +305,7 @@ internal sealed class MfMp4Writer : IDisposable
                 ThrowIfFailed(sample.SetSampleDuration(duration100ns), "IMFSample.SetSampleDuration(audio)");
 
                 ThrowIfFailed(_sinkWriter.WriteSample(_audioStreamIndex, sample), "WriteSample(audio)");
+                AudioBytesWritten += count;
             }
             finally
             {
@@ -355,10 +357,10 @@ internal sealed class MfMp4Writer : IDisposable
                 _sinkWriter = null;
             }
 
-            if (_mfStarted)
+            if (_mfSession is not null)
             {
-                _mfStarted = false;
-                try { _ = MFShutdown(); } catch { }
+                _mfSession.Dispose();
+                _mfSession = null;
             }
         }
     }
@@ -391,10 +393,16 @@ internal sealed class ScreenVideoRecorder : IDisposable
     private readonly int _maxWidth;
 
     private readonly CancellationTokenSource _cts = new();
+    private readonly ConcurrentQueue<byte[]> _earlyAudioQueue = new();
+    private readonly object _audioStateLock = new();
     private Thread? _captureThread;
     private MfMp4Writer? _writer;
     private MicAudioCapture? _mic;
     private Stopwatch? _clock;
+    private bool _writerReady;
+    private long _earlyAudioBufferedBytes;
+    private long _earlyAudioBytesDrained;
+    private long _audioBytesWritten;
     private int _videoWidth;
     private int _videoHeight;
     private bool _micActive;
@@ -425,6 +433,8 @@ internal sealed class ScreenVideoRecorder : IDisposable
     public int VideoHeight => _videoHeight;
     public bool MicActive => _micActive;
     public int FramesEncoded => Volatile.Read(ref _framesEncoded);
+    public long AudioBytesWritten => Interlocked.Read(ref _audioBytesWritten);
+    public long EarlyAudioBytesDrained => Interlocked.Read(ref _earlyAudioBytesDrained);
 
     public static IReadOnlyList<DisplayMonitorInfo> EnumerateDisplays()
     {
@@ -483,29 +493,73 @@ internal sealed class ScreenVideoRecorder : IDisposable
 
         (_videoWidth, _videoHeight) = ComputeTargetDimensions(monitor.Width, monitor.Height, _maxWidth);
 
-        _clock = Stopwatch.StartNew();
-        _writer = new MfMp4Writer(_outputPath, _videoWidth, _videoHeight, _fps, enableAudio: _withMic);
-        _warning = _writer.InitWarning;
+        // Kick off IMFSinkWriter creation in parallel while starting MicAudioCapture immediately.
+        // Early PCM packets captured during SinkWriter spin-up are queued in _earlyAudioQueue
+        // and drained starting at sampleTime = 0 as soon as BeginWriting() completes.
+        Task<MfMp4Writer> writerTask = Task.Run(() =>
+            new MfMp4Writer(_outputPath, _videoWidth, _videoHeight, _fps, enableAudio: _withMic));
 
-        if (_withMic && _writer.HasAudioStream)
+        string? micWarning = null;
+        if (_withMic)
         {
-            _mic = new MicAudioCapture((pcm, count) =>
-            {
-                long now100ns = GetElapsed100ns(_clock!);
-                _writer?.WriteAudioPcm(pcm, count, now100ns);
-            });
+            _mic = new MicAudioCapture(OnMicPcmData);
             if (_mic.TryStart(out string? micErr))
             {
+                // Anchor shared A/V clock right when waveInStart begins capturing PCM.
+                _clock = Stopwatch.StartNew();
                 _micActive = true;
             }
             else
             {
                 _micActive = false;
-                _warning = string.IsNullOrEmpty(_warning)
-                    ? $"Mic unavailable ({micErr}); recording video track without mic audio."
-                    : $"{_warning}; Mic unavailable ({micErr})";
+                micWarning = $"Mic unavailable ({micErr}); recording video track without mic audio.";
                 _mic.Dispose();
                 _mic = null;
+            }
+        }
+
+        MfMp4Writer writer;
+        try
+        {
+            writer = writerTask.GetAwaiter().GetResult();
+        }
+        catch
+        {
+            StopAndDisposeMic();
+            ClearEarlyAudioQueue();
+            throw;
+        }
+
+        _writer = writer;
+        _warning = writer.InitWarning;
+        if (!string.IsNullOrEmpty(micWarning))
+        {
+            _warning = string.IsNullOrEmpty(_warning) ? micWarning : $"{_warning}; {micWarning}";
+        }
+
+        if (_micActive && !writer.HasAudioStream)
+        {
+            // AAC stream unavailable; tear down mic cleanly.
+            StopAndDisposeMic();
+            ClearEarlyAudioQueue();
+            _micActive = false;
+        }
+
+        _clock ??= Stopwatch.StartNew();
+
+        if (_micActive && writer.HasAudioStream)
+        {
+            lock (_audioStateLock)
+            {
+                long drained = 0;
+                while (_earlyAudioQueue.TryDequeue(out byte[]? earlyPcm))
+                {
+                    writer.WriteAudioPcm(earlyPcm, earlyPcm.Length, anchorWallClock100ns: 0);
+                    drained += earlyPcm.Length;
+                }
+                _earlyAudioBufferedBytes = 0;
+                Interlocked.Add(ref _earlyAudioBytesDrained, drained);
+                _writerReady = true;
             }
         }
 
@@ -515,6 +569,59 @@ internal sealed class ScreenVideoRecorder : IDisposable
             Name = "SkydiveAutoRecord.ScreenCapture"
         };
         _captureThread.Start();
+    }
+
+    private void OnMicPcmData(byte[] pcm, int count)
+    {
+        if (count <= 0 || _stopped)
+            return;
+
+        lock (_audioStateLock)
+        {
+            if (_stopped)
+                return;
+
+            if (_writerReady && _writer is not null)
+            {
+                // Anchor at 0 for the very first sample (matches waveInStart == _clock t=0);
+                // subsequent samples advance strictly by PCM sample duration.
+                _writer.WriteAudioPcm(pcm, count, anchorWallClock100ns: 0);
+                return;
+            }
+
+            // Cap pre-buffer at ~10 seconds as a safety bound while IMFSinkWriter spins up.
+            const long maxEarlyBufferBytes = MicAudioCapture.AvgBytesPerSec * 10L;
+            if (_earlyAudioBufferedBytes + count <= maxEarlyBufferBytes)
+            {
+                byte[] copy = GC.AllocateUninitializedArray<byte>(count);
+                Buffer.BlockCopy(pcm, 0, copy, 0, count);
+                _earlyAudioQueue.Enqueue(copy);
+                _earlyAudioBufferedBytes += count;
+            }
+        }
+    }
+
+    private void StopAndDisposeMic()
+    {
+        try
+        {
+            _mic?.Stop();
+            _mic?.Dispose();
+            _mic = null;
+        }
+        catch
+        {
+            // Best-effort audio teardown.
+        }
+    }
+
+    private void ClearEarlyAudioQueue()
+    {
+        lock (_audioStateLock)
+        {
+            while (_earlyAudioQueue.TryDequeue(out _)) { }
+            _earlyAudioBufferedBytes = 0;
+        }
     }
 
     public RecorderStopResult Stop()
@@ -539,20 +646,22 @@ internal sealed class ScreenVideoRecorder : IDisposable
             _captureThread.Join(10_000);
         }
 
-        try
+        StopAndDisposeMic();
+
+        lock (_audioStateLock)
         {
-            _mic?.Stop();
-            _mic?.Dispose();
-            _mic = null;
-        }
-        catch
-        {
-            // Best-effort audio teardown.
+            _writerReady = false;
+            while (_earlyAudioQueue.TryDequeue(out _)) { }
+            _earlyAudioBufferedBytes = 0;
         }
 
         try
         {
-            _writer?.FinalizeFile();
+            if (_writer is not null)
+            {
+                Interlocked.Exchange(ref _audioBytesWritten, _writer.AudioBytesWritten);
+                _writer.FinalizeFile();
+            }
         }
         catch (Exception ex)
         {
@@ -648,11 +757,18 @@ internal sealed class ScreenVideoRecorder : IDisposable
 
             nint captureTargetDc = needsScale ? fullMemDc : scaledMemDc;
             var clock = _clock ?? Stopwatch.StartNew();
+            double loopStartMs = clock.Elapsed.TotalMilliseconds;
             long frameIndex = 0;
 
             while (!ct.IsCancellationRequested)
             {
-                long frameStart100ns = GetElapsed100ns(clock);
+                long actualNow100ns = GetElapsed100ns(clock);
+                // Anchor frame 0 at sampleTime = 0 spanning through frame 1 so video starts cleanly at t=0
+                // with zero black gap while every subsequent frame tracks the exact shared A/V Stopwatch.
+                long sampleTime100ns = frameIndex == 0 ? 0 : actualNow100ns;
+                long sampleDuration100ns = frameIndex == 0
+                    ? actualNow100ns + frameDuration100ns
+                    : frameDuration100ns;
 
                 bool captured = BitBlt(captureTargetDc, 0, 0, srcW, srcH, screenDc, monitor.Left, monitor.Top, SRCCOPY);
                 if (captured)
@@ -685,12 +801,12 @@ internal sealed class ScreenVideoRecorder : IDisposable
 
                 if (hasValidFrame && _writer is not null)
                 {
-                    _writer.WriteVideoFrame(workBuffer, frameStart100ns, frameDuration100ns);
+                    _writer.WriteVideoFrame(workBuffer, sampleTime100ns, sampleDuration100ns);
                     Interlocked.Increment(ref _framesEncoded);
                 }
 
                 frameIndex++;
-                double nextDueMs = frameIndex * frameIntervalMs;
+                double nextDueMs = loopStartMs + frameIndex * frameIntervalMs;
                 double remainingMs = nextDueMs - clock.Elapsed.TotalMilliseconds;
                 if (remainingMs > 1.5)
                 {

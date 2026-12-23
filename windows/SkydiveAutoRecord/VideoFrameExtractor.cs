@@ -54,7 +54,7 @@ internal static class VideoFrameExtractor
         bool usePng = string.Equals(format, "png", StringComparison.OrdinalIgnoreCase);
         string ext = usePng ? "png" : "jpg";
 
-        ThrowIfFailed(MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET), "MFStartup");
+        using var mfSession = MediaFoundationSession.Acquire();
         IMFAttributes? attrs = null;
         IMFSourceReader? reader = null;
         IMFMediaType? requestedType = null;
@@ -166,7 +166,6 @@ internal static class VideoFrameExtractor
             SafeRelease(requestedType);
             SafeRelease(reader);
             SafeRelease(attrs);
-            _ = MFShutdown();
         }
     }
 

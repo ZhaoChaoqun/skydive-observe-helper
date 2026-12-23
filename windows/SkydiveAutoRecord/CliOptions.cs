@@ -13,8 +13,9 @@ internal sealed class WatchOptions
     public int Fps { get; set; } = 15;
     public double StopGraceSec { get; set; } = 8.0;
     public double IdleTimeoutSec { get; set; } = 15.0;
+    public double VoiceIdleTimeoutSec { get; set; } = 65.0;
     public double MaxActiveTurnStallSec { get; set; } = 60.0;
-    public double PollIntervalSec { get; set; } = 0.25;
+    public double PollIntervalSec { get; set; } = 0.10;
     public bool WithMic { get; set; } = true;
     public bool ShowClicks { get; set; } = true;
 
@@ -83,6 +84,9 @@ internal static class CliOptionsParser
                     break;
                 case "--idle-timeout":
                     opts.IdleTimeoutSec = ParseDouble(RequireValue(args, ref i, arg), arg, 1.0, 600.0);
+                    break;
+                case "--voice-idle-timeout":
+                    opts.VoiceIdleTimeoutSec = ParseDouble(RequireValue(args, ref i, arg), arg, 5.0, 600.0);
                     break;
                 case "--max-turn-stall":
                     opts.MaxActiveTurnStallSec = ParseDouble(RequireValue(args, ref i, arg), arg, 5.0, 600.0);

@@ -2,7 +2,7 @@ using System.Runtime.InteropServices;
 
 namespace SkydiveAutoRecord;
 
-internal static class MediaFoundationInterop
+internal static partial class MediaFoundationInterop
 {
     public const uint MF_VERSION = 0x00020070;
     public const uint MFSTARTUP_NOSOCKET = 0x00000001;
@@ -88,6 +88,70 @@ internal static class MediaFoundationInterop
 
     [DllImport("mfplat.dll", ExactSpelling = true)]
     public static extern int MFShutdown();
+}
+
+/// <summary>
+/// Process-wide reference-counted Media Foundation lifetime lease.
+/// Keeps MFStartup warm across the daemon lifetime so opening IMFSinkWriter on
+/// trigger skips cold Media Foundation initialization, while remaining safe and
+/// idempotent for standalone callers and tests.
+/// </summary>
+internal sealed class MediaFoundationSession : IDisposable
+{
+    private static readonly object Gate = new();
+    private static int _refCount;
+    private int _disposed;
+
+    private MediaFoundationSession()
+    {
+    }
+
+    public static int ActiveLeaseCount
+    {
+        get
+        {
+            lock (Gate)
+                return _refCount;
+        }
+    }
+
+    public static MediaFoundationSession Acquire()
+    {
+        lock (Gate)
+        {
+            if (_refCount == 0)
+            {
+                MediaFoundationInterop.ThrowIfFailed(
+                    MediaFoundationInterop.MFStartup(
+                        MediaFoundationInterop.MF_VERSION,
+                        MediaFoundationInterop.MFSTARTUP_NOSOCKET),
+                    "MFStartup");
+            }
+            _refCount++;
+        }
+        return new MediaFoundationSession();
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+
+        lock (Gate)
+        {
+            if (_refCount <= 0)
+                return;
+            _refCount--;
+            if (_refCount == 0)
+            {
+                try { _ = MediaFoundationInterop.MFShutdown(); } catch { }
+            }
+        }
+    }
+}
+
+internal static partial class MediaFoundationInterop
+{
 
     [DllImport("mfplat.dll", ExactSpelling = true)]
     public static extern int MFCreateAttributes(out IMFAttributes ppMFAttributes, uint cInitialSize);

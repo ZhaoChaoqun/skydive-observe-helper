@@ -11,7 +11,10 @@ var tests = new (string Name, Func<Task> Run)[]
     ("TelemetryWatcher_BaselineEof_And_NewEvents_WindowsAndMacSchemas", TestTelemetryWatcherSchemasAsync),
     ("TelemetryWatcher_PartialLineBuffering_NewFileFromZero_And_Truncation", TestTelemetryWatcherEdgeCasesAsync),
     ("RecordingBundleSession_ArchiveGeneration_And_BargeInContinuity", TestRecordingBundleSessionAsync),
+    ("VoiceSessionLifecycle_ThinkingPause_StopGrace_IdleTimeout_And_AppExit", TestVoiceSessionLifecycleAsync),
+    ("VoiceSpeechStarted_ImmediateTrigger_And_FrontmostAppsExtraction", TestVoiceSpeechStartedAndFrontmostAppsAsync),
     ("CliOptions_And_TargetDimensions", TestCliAndDimensionsAsync),
+    ("MediaFoundationSession_RefCounted_And_Idempotent", TestMediaFoundationSessionRefCountAsync),
     ("MediaFoundation_SyntheticH264_OrientationAndColorRoundTrip", TestSyntheticH264OrientationAsync),
     ("MediaFoundation_LiveDesktopCapture_And_ExtractFrames", TestLiveDesktopCaptureAsync),
 };
@@ -253,6 +256,249 @@ static Task TestRecordingBundleSessionAsync()
     return Task.CompletedTask;
 }
 
+static Task TestVoiceSessionLifecycleAsync()
+{
+    string root = Path.Combine(Path.GetTempPath(), $"skydive-test-voice-{Guid.NewGuid():N}");
+    string telDir = Path.Combine(root, "telemetry");
+    string outDir = Path.Combine(root, "out");
+    Directory.CreateDirectory(telDir);
+    Directory.CreateDirectory(outDir);
+
+    try
+    {
+        // 1. Verify voice_session_started is both a start trigger and keep-alive activity event.
+        Assert(TelemetryClassifier.IsStartTrigger("voice_session_started"), "voice_session_started must be a start trigger");
+        Assert(TelemetryClassifier.IsActivityKeepAlive("voice_session_started"), "voice_session_started must keep session alive");
+
+        // 2. Thinking pause + multi-turn voice chat + ~3s stop after voice_session_stopped.
+        double fakeNow = 0.0;
+        var session = new RecordingBundleSession(
+            sid: "voice001",
+            outRoot: outDir,
+            telemetryDir: telDir,
+            display: 1,
+            fps: 15,
+            withMic: false,
+            showClicks: true,
+            triggerSource: "copilot_telemetry:voice_session_started",
+            recorderFactory: _ => null,
+            monoSecondsProvider: () => fakeNow);
+
+        session.Start();
+
+        Assert(TelemetryWatcher.TryParseEventLine("f",
+            "{\"sid\":\"voice001\",\"turn\":0,\"event\":\"voice_session_started\"}", out var evVoiceStart), "parse voice_session_started");
+        session.RecordEvent(evVoiceStart);
+        Assert(session.VoiceActive && !session.TurnActive, "voice_session_started should set VoiceActive=true, TurnActive=false");
+
+        // User thinks for 25s (> default 15s idle_timeout, < 65s voice_idle_timeout) -> must stay alive!
+        fakeNow = 25.0;
+        Assert(session.EvaluateStopReason(8.0, 15.0, 65.0, 60.0, () => true, appWasRunningAtStart: true) is null,
+            "voice_session_started must stay alive across 25s thinking pause");
+
+        // User starts speaking -> turn 1 executes and completes.
+        Assert(TelemetryWatcher.TryParseEventLine("f",
+            "{\"sid\":\"voice001\",\"turn\":0,\"event\":\"voice.speech_started\"}", out var evSpeech1), "parse voice.speech_started");
+        Assert(TelemetryWatcher.TryParseEventLine("f",
+            "{\"sid\":\"voice001\",\"turn\":1,\"event\":\"turn.start\",\"user_input\":\"请帮我画一朵花\",\"from_voice\":true}", out var evTurn1), "parse turn.start 1");
+        Assert(TelemetryWatcher.TryParseEventLine("f",
+            "{\"sid\":\"voice001\",\"turn\":1,\"event\":\"turn.done\",\"completed\":true,\"stop_reason\":\"completed\"}", out var evDone1), "parse turn.done 1");
+
+        session.RecordEvent(evSpeech1);
+        fakeNow = 26.5;
+        session.RecordEvent(evTurn1);
+        Assert(session.TurnActive && session.VoiceActive, "Turn 1 should be active inside voice session");
+        fakeNow = 35.0;
+        session.RecordEvent(evDone1);
+        Assert(!session.TurnActive && session.VoiceActive && !session.HasTurnEnded,
+            "turn.done while voice mic is still open must NOT trigger HasTurnEnded");
+
+        // User pauses 30s between turns (> 8s stop_grace and > 15s idle_timeout, < 65s voice_idle_timeout).
+        fakeNow = 65.0;
+        Assert(session.EvaluateStopReason(8.0, 15.0, 65.0, 60.0, () => true, appWasRunningAtStart: true) is null,
+            "Multi-turn voice session must stay alive across 30s inter-turn thinking pause");
+
+        // User turns mic off (no active turn) -> must wait ~3s, NOT stop immediately and NOT wait 8s!
+        Assert(TelemetryWatcher.TryParseEventLine("f",
+            "{\"sid\":\"voice001\",\"turn\":1,\"event\":\"voice_session_stopped\"}", out var evVoiceStop), "parse voice_session_stopped");
+        session.RecordEvent(evVoiceStop);
+        Assert(!session.VoiceActive && !session.TurnActive && session.HasVoiceStopped && !session.HasTurnEnded,
+            "voice_session_stopped with no active turn should enter HasVoiceStopped grace");
+
+        fakeNow = 67.5; // +2.5s (< 3.0s)
+        Assert(session.EvaluateStopReason(8.0, 15.0, 65.0, 60.0, () => true, appWasRunningAtStart: true) is null,
+            "Must not stop before ~3s post-voice grace elapses");
+
+        fakeNow = 68.1; // +3.1s (>= 3.0s)
+        string? stopReason = session.EvaluateStopReason(8.0, 15.0, 65.0, 60.0, () => true, appWasRunningAtStart: true);
+        Assert(stopReason == "voice_session_stopped",
+            $"Expected stop reason 'voice_session_stopped' after ~3s, got '{stopReason}'");
+
+        // 3. Forgotten open mic -> auto-stops cleanly at voice_idle_timeout (65s).
+        fakeNow = 100.0;
+        var idleVoiceSession = new RecordingBundleSession(
+            sid: "voice002", outRoot: outDir, telemetryDir: telDir,
+            display: 1, fps: 15, withMic: false, showClicks: false,
+            triggerSource: "copilot_telemetry:voice_session_started",
+            recorderFactory: _ => null, monoSecondsProvider: () => fakeNow);
+        idleVoiceSession.Start();
+        idleVoiceSession.RecordEvent(evVoiceStart);
+
+        fakeNow = 164.0; // 64s silent
+        Assert(idleVoiceSession.EvaluateStopReason(8.0, 15.0, 65.0, 60.0, () => true, appWasRunningAtStart: true) is null,
+            "Must stay alive at 64s (< 65s voice_idle_timeout)");
+        fakeNow = 165.0; // 65s silent
+        string? idleStop = idleVoiceSession.EvaluateStopReason(8.0, 15.0, 65.0, 60.0, () => true, appWasRunningAtStart: true);
+        Assert(idleStop == "voice_idle_timeout",
+            $"Expected 'voice_idle_timeout' at 65s silence, got '{idleStop}'");
+
+        // 4. Skydive.Windows exits while VoiceActive == true -> must stop cleanly with copilot_process_exited!
+        fakeNow = 200.0;
+        var exitVoiceSession = new RecordingBundleSession(
+            sid: "voice003", outRoot: outDir, telemetryDir: telDir,
+            display: 1, fps: 15, withMic: false, showClicks: false,
+            triggerSource: "copilot_telemetry:voice_session_started",
+            recorderFactory: _ => null, monoSecondsProvider: () => fakeNow);
+        exitVoiceSession.Start();
+        exitVoiceSession.RecordEvent(evVoiceStart);
+        fakeNow = 202.0; // 2s idle and Skydive.Windows exited
+        string? exitStop = exitVoiceSession.EvaluateStopReason(8.0, 15.0, 65.0, 60.0, () => false, appWasRunningAtStart: true);
+        Assert(exitStop == "copilot_process_exited",
+            $"Expected 'copilot_process_exited' when Skydive.Windows exits during active voice session, got '{exitStop}'");
+
+        // 5. voice_session_stopped WHILE a turn IS active -> must keep recording until turn.done + stop_grace!
+        fakeNow = 300.0;
+        var midTurnVoiceSession = new RecordingBundleSession(
+            sid: "voice004", outRoot: outDir, telemetryDir: telDir,
+            display: 1, fps: 15, withMic: false, showClicks: false,
+            triggerSource: "copilot_telemetry:voice_session_started",
+            recorderFactory: _ => null, monoSecondsProvider: () => fakeNow);
+        midTurnVoiceSession.Start();
+        midTurnVoiceSession.RecordEvent(evVoiceStart);
+        fakeNow = 301.0;
+        midTurnVoiceSession.RecordEvent(evTurn1);
+        fakeNow = 302.0;
+        midTurnVoiceSession.RecordEvent(evVoiceStop);
+        Assert(!midTurnVoiceSession.VoiceActive && midTurnVoiceSession.TurnActive && !midTurnVoiceSession.HasVoiceStopped,
+            "voice_session_stopped during active turn must keep TurnActive=true");
+        fakeNow = 310.0; // +8s after voice_session_stopped, turn still running
+        Assert(midTurnVoiceSession.EvaluateStopReason(8.0, 15.0, 65.0, 60.0, () => true, appWasRunningAtStart: true) is null,
+            "Must NOT stop while agent turn is still running after mic toggled off");
+        midTurnVoiceSession.RecordEvent(evDone1);
+        fakeNow = 318.1; // +8.1s after turn.done
+        string? midTurnStop = midTurnVoiceSession.EvaluateStopReason(8.0, 15.0, 65.0, 60.0, () => true, appWasRunningAtStart: true);
+        Assert(midTurnStop == "turn_ended",
+            $"Expected 'turn_ended' after active turn completes, got '{midTurnStop}'");
+    }
+    finally
+    {
+        if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+    }
+    return Task.CompletedTask;
+}
+
+static Task TestVoiceSpeechStartedAndFrontmostAppsAsync()
+{
+    string root = Path.Combine(Path.GetTempPath(), $"skydive-test-apps-{Guid.NewGuid():N}");
+    string telDir = Path.Combine(root, "telemetry");
+    string outDir = Path.Combine(root, "out");
+    Directory.CreateDirectory(telDir);
+    Directory.CreateDirectory(outDir);
+
+    try
+    {
+        // voice.speech_started must trigger immediately & keep session alive.
+        Assert(TelemetryClassifier.IsStartTrigger("voice.speech_started"), "voice.speech_started must be a start trigger");
+        Assert(TelemetryClassifier.IsActivityKeepAlive("voice.speech_started"), "voice.speech_started must be keep-alive");
+
+        var session = new RecordingBundleSession(
+            sid: "apps001",
+            outRoot: outDir,
+            telemetryDir: telDir,
+            display: 1,
+            fps: 15,
+            withMic: false,
+            showClicks: false,
+            triggerSource: "copilot_telemetry:voice.speech_started",
+            recorderFactory: _ => null);
+        session.Start();
+
+        // Mix Windows "app" (including empty "" and whitespace "   "), macOS "frontmost_app",
+        // and empty "frontmost_app" paired with non-empty "app".
+        string[] lines =
+        [
+            "{\"sid\":\"apps001\",\"turn\":0,\"event\":\"voice.speech_started\"}",
+            "{\"sid\":\"apps001\",\"turn\":0,\"event\":\"voice.prefetch_frame\",\"app\":\"\"}",
+            "{\"sid\":\"apps001\",\"turn\":0,\"event\":\"voice.prefetch_frame\",\"app\":\"   \"}",
+            "{\"sid\":\"apps001\",\"turn\":1,\"event\":\"turn.start\",\"user_input\":\"请帮我画一朵花\"}",
+            "{\"sid\":\"apps001\",\"turn\":1,\"event\":\"capture.initial\",\"app\":\"msedge\",\"window\":\"Edge\"}",
+            "{\"sid\":\"apps001\",\"turn\":1,\"event\":\"capture.initial\",\"frontmost_app\":\"\",\"app\":\"WindowsTerminal\"}",
+            "{\"sid\":\"apps001\",\"turn\":1,\"name\":\"capture.after\",\"frontmost_app\":\"Finder\"}",
+            "{\"sid\":\"apps001\",\"turn\":1,\"event\":\"turn.done\",\"completed\":true,\"stop_reason\":\"completed\"}"
+        ];
+
+        foreach (string line in lines)
+        {
+            Assert(TelemetryWatcher.TryParseEventLine("f", line, out var ev), $"Failed parsing line: {line}");
+            session.RecordEvent(ev);
+        }
+
+        // Also test direct raw-line fallback in RecordingBundleSession when AppName is null.
+        session.RecordEvent(new TelemetryEvent(
+            SourceFile: "f",
+            RawLine: "{\"sid\":\"apps001\",\"turn\":1,\"event\":\"capture.initial\",\"app\":\"Microsoft.Media.Player\"}",
+            EventName: "capture.initial",
+            SessionId: "apps001",
+            Turn: 1,
+            Prompt: null,
+            AppName: null,
+            Reason: null,
+            StopReason: null,
+            Screenshot: null,
+            ToolName: null,
+            FromVoice: null,
+            Completed: null,
+            Interrupted: null));
+
+        _ = session.Stop("turn_ended");
+
+        using var metaDoc = JsonDocument.Parse(File.ReadAllText(session.MetaPath));
+        var appsEl = metaDoc.RootElement.GetProperty("frontmost_apps");
+        string[] apps = appsEl.EnumerateArray().Select(static x => x.GetString() ?? "").ToArray();
+        Assert(apps.Length == 4, $"Expected 4 non-empty unique apps, got {apps.Length}: [{string.Join(", ", apps)}]");
+        Assert(apps.SequenceEqual(["Finder", "Microsoft.Media.Player", "WindowsTerminal", "msedge"]),
+            $"Unexpected frontmost_apps order/contents: [{string.Join(", ", apps)}]");
+
+        string mdText = File.ReadAllText(session.MarkdownPath);
+        Assert(mdText.Contains("Finder, Microsoft.Media.Player, WindowsTerminal, msedge"),
+            $"summary.md missing expected frontmost apps line: {mdText}");
+    }
+    finally
+    {
+        if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+    }
+    return Task.CompletedTask;
+}
+
+static Task TestMediaFoundationSessionRefCountAsync()
+{
+    int baseline = MediaFoundationSession.ActiveLeaseCount;
+    var lease1 = MediaFoundationSession.Acquire();
+    Assert(MediaFoundationSession.ActiveLeaseCount == baseline + 1, "Lease 1 should increment refcount");
+    var lease2 = MediaFoundationSession.Acquire();
+    Assert(MediaFoundationSession.ActiveLeaseCount == baseline + 2, "Lease 2 should increment refcount");
+
+    // Double-dispose must be idempotent.
+    lease2.Dispose();
+    lease2.Dispose();
+    Assert(MediaFoundationSession.ActiveLeaseCount == baseline + 1, "Double-dispose of lease2 must only decrement once");
+
+    lease1.Dispose();
+    lease1.Dispose();
+    Assert(MediaFoundationSession.ActiveLeaseCount == baseline, "Refcount should return cleanly to baseline");
+    return Task.CompletedTask;
+}
+
 static Task TestCliAndDimensionsAsync()
 {
     var (w1, h1) = ScreenVideoRecorder.ComputeTargetDimensions(2880, 1920, 1920);
@@ -264,12 +510,17 @@ static Task TestCliAndDimensionsAsync()
     var (w3, h3) = ScreenVideoRecorder.ComputeTargetDimensions(1280, 720, 1920);
     Assert(w3 == 1280 && h3 == 720, $"Expected 1280x720 unchanged, got {w3}x{h3}");
 
+    var defaultOpts = CliOptionsParser.ParseWatchOptions([], 0);
+    Assert(Math.Abs(defaultOpts.PollIntervalSec - 0.10) < 0.0001, $"Default PollIntervalSec expected 0.10, got {defaultOpts.PollIntervalSec}");
+    Assert(Math.Abs(defaultOpts.VoiceIdleTimeoutSec - 65.0) < 0.0001, $"Default VoiceIdleTimeoutSec expected 65.0, got {defaultOpts.VoiceIdleTimeoutSec}");
+
     var opts = CliOptionsParser.ParseWatchOptions(
-        ["--copilot-out-dir", "C:\\tmp\\out", "--copilot-telemetry-dir", "C:\\tmp\\tel", "--display", "2", "--fps", "20", "--copilot-stop-grace", "6.5", "--no-mic", "--no-clicks"],
+        ["--copilot-out-dir", "C:\\tmp\\out", "--copilot-telemetry-dir", "C:\\tmp\\tel", "--display", "2", "--fps", "20", "--copilot-stop-grace", "6.5", "--voice-idle-timeout", "75.5", "--poll-interval", "0.15", "--no-mic", "--no-clicks"],
         0);
     Assert(opts.OutDir == "C:\\tmp\\out", "OutDir parse mismatch");
     Assert(opts.TelemetryDir == "C:\\tmp\\tel", "TelemetryDir parse mismatch");
     Assert(opts.Display == 2 && opts.Fps == 20 && Math.Abs(opts.StopGraceSec - 6.5) < 0.001, "Watch numeric opts mismatch");
+    Assert(Math.Abs(opts.VoiceIdleTimeoutSec - 75.5) < 0.001 && Math.Abs(opts.PollIntervalSec - 0.15) < 0.001, "VoiceIdleTimeout / PollInterval parse mismatch");
     Assert(!opts.WithMic && !opts.ShowClicks, "Watch boolean flags mismatch");
 
     return Task.CompletedTask;
@@ -351,6 +602,8 @@ static async Task TestLiveDesktopCaptureAsync()
         Assert(displays.Count >= 1, "Expected at least 1 display");
         var expectedDims = ScreenVideoRecorder.ComputeTargetDimensions(displays[0].Width, displays[0].Height, ScreenVideoRecorder.DefaultMaxWidth);
 
+        using var mfWarm = MediaFoundationSession.Acquire();
+        var startSw = System.Diagnostics.Stopwatch.StartNew();
         using var recorder = new ScreenVideoRecorder(
             outputPath: mp4Path,
             displayIndex: 1,
@@ -359,11 +612,18 @@ static async Task TestLiveDesktopCaptureAsync()
             showClicks: true);
 
         recorder.Start();
+        double startMs = startSw.Elapsed.TotalMilliseconds;
         await Task.Delay(2100);
         var stopResult = recorder.Stop();
 
         Assert(stopResult.Succeeded, $"Live capture failed: {stopResult.Error}");
         Assert(stopResult.FramesEncoded >= 15, $"Expected >= 15 frames in 2.1s @ 15fps, got {stopResult.FramesEncoded}");
+        if (stopResult.MicActive)
+        {
+            double audioSec = recorder.AudioBytesWritten / (double)MicAudioCapture.AvgBytesPerSec;
+            Assert(audioSec >= 1.7,
+                $"Expected >= 1.7s of mic PCM written in 2.1s capture (no cold-start audio drop), got {audioSec:0.00}s ({recorder.AudioBytesWritten} bytes, start={startMs:0}ms, earlyDrained={recorder.EarlyAudioBytesDrained} bytes)");
+        }
         Assert(stopResult.Width == expectedDims.OutWidth && stopResult.Height == expectedDims.OutHeight,
             $"Dimensions mismatch: got {stopResult.Width}x{stopResult.Height}, expected {expectedDims.OutWidth}x{expectedDims.OutHeight}");
 

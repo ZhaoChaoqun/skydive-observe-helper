@@ -19,8 +19,8 @@ internal sealed class MicAudioCapture : IDisposable
     private const uint CALLBACK_EVENT = 0x00050000;
     private const ushort WAVE_FORMAT_PCM = 1;
     private const uint WHDR_DONE = 0x00000001;
-    private const int BufferCount = 4;
-    private const int BufferDurationMs = 100;
+    private const int BufferCount = 8;
+    private const int BufferDurationMs = 40;
 
     private readonly Action<byte[], int> _onPcmData;
     private readonly AutoResetEvent _bufferEvent = new(false);
@@ -142,23 +142,24 @@ internal sealed class MicAudioCapture : IDisposable
     private void PumpLoop()
     {
         int headerSize = Marshal.SizeOf<WAVEHDR>();
+        int nextBufferIndex = 0;
         while (!_stopping)
         {
-            _bufferEvent.WaitOne(50);
+            _bufferEvent.WaitOne(20);
             if (_stopping || _hWaveIn == 0)
                 break;
 
-            for (int i = 0; i < BufferCount; i++)
+            // Drain completed buffers in strict FIFO ring order so PCM chunks stay chronological.
+            for (int visited = 0; visited < BufferCount && !_stopping; visited++)
             {
-                if (_stopping)
-                    break;
+                int i = nextBufferIndex;
                 nint hdrPtr = _headerPtrs[i];
                 if (hdrPtr == 0)
-                    continue;
+                    break;
 
                 var hdr = Marshal.PtrToStructure<WAVEHDR>(hdrPtr);
                 if ((hdr.dwFlags & WHDR_DONE) == 0)
-                    continue;
+                    break;
 
                 int recorded = (int)Math.Min(hdr.dwBytesRecorded, (uint)_buffers[i].Length);
                 if (recorded > 0)
@@ -180,6 +181,8 @@ internal sealed class MicAudioCapture : IDisposable
                     Marshal.StructureToPtr(hdr, hdrPtr, false);
                     _ = waveInAddBuffer(_hWaveIn, hdrPtr, (uint)headerSize);
                 }
+
+                nextBufferIndex = (nextBufferIndex + 1) % BufferCount;
             }
         }
     }
