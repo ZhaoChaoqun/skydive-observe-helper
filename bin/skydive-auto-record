@@ -405,6 +405,323 @@ class CopilotTelemetryWatcher:
         return results
 
 
+def find_media_tool(name: str) -> str | None:
+    """Resolve ffmpeg/ffprobe even when launched from a minimal daemon PATH."""
+    found = shutil.which(name)
+    if found:
+        return found
+    for prefix in ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"):
+        candidate = os.path.join(prefix, name)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def build_screencapture_cmd(
+    display: int,
+    video_path: Path,
+    *,
+    show_clicks: bool,
+    with_mic: bool,
+    use_external_mic: bool,
+    with_system_audio: bool = True,
+) -> list[str]:
+    cmd = ["/usr/sbin/screencapture", "-v", "-C", "-x", "-D", str(display)]
+    if show_clicks:
+        cmd.append("-k")
+    if with_mic:
+        if use_external_mic:
+            if with_system_audio:
+                cmd.append("-A")
+        else:
+            cmd.append("-g")
+            if with_system_audio:
+                cmd.append("-A")
+    cmd.append(str(video_path))
+    return cmd
+
+
+def build_ffmpeg_mic_cmd(ffmpeg_bin: str, mic_wav_path: Path, audio_device: str = ":default") -> list[str]:
+    return [
+        ffmpeg_bin,
+        "-y",
+        "-nostdin",
+        "-v",
+        "error",
+        "-f",
+        "avfoundation",
+        "-i",
+        audio_device,
+        "-ar",
+        "48000",
+        "-ac",
+        "1",
+        "-c:a",
+        "pcm_s16le",
+        str(mic_wav_path),
+    ]
+
+
+def build_audio_mux_cmd(
+    ffmpeg_bin: str,
+    video_path: Path,
+    mic_wav_path: Path,
+    out_path: Path,
+    *,
+    has_system_audio: bool,
+) -> list[str]:
+    if has_system_audio:
+        return [
+            ffmpeg_bin,
+            "-y",
+            "-nostdin",
+            "-v",
+            "error",
+            "-i",
+            str(video_path),
+            "-i",
+            str(mic_wav_path),
+            "-filter_complex",
+            "[0:a:0][1:a:0]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95[aout]",
+            "-map",
+            "0:v:0",
+            "-map",
+            "[aout]",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "160k",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-movflags",
+            "+faststart",
+            str(out_path),
+        ]
+    return [
+        ffmpeg_bin,
+        "-y",
+        "-nostdin",
+        "-v",
+        "error",
+        "-i",
+        str(video_path),
+        "-i",
+        str(mic_wav_path),
+        "-map",
+        "0:v:0",
+        "-map",
+        "1:a:0",
+        "-c:v",
+        "copy",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-ar",
+        "48000",
+        "-ac",
+        "1",
+        "-shortest",
+        "-movflags",
+        "+faststart",
+        str(out_path),
+    ]
+
+
+def probe_has_audio_stream(video_path: Path, ffprobe_bin: str | None = None) -> bool:
+    tool = ffprobe_bin or find_media_tool("ffprobe")
+    if not tool or not video_path.exists():
+        return False
+    try:
+        out = subprocess.check_output(
+            [
+                tool,
+                "-v",
+                "error",
+                "-select_streams",
+                "a",
+                "-show_entries",
+                "stream=index",
+                "-of",
+                "csv=p=0",
+                str(video_path),
+            ],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=8,
+        )
+        return bool(out.strip())
+    except Exception:
+        return False
+
+
+class MacAudioVideoRecorder:
+    """Reliable macOS screen + system audio + live mic recorder.
+
+    Workaround for macOS 15 `replayd` `SCMicAudioCaptureSession` silently dropping
+    microphone samples after CoreAudio route changes when using `screencapture -g`:
+    records 4K60 screen + system audio via `screencapture -v -A` while capturing
+    the current default macOS microphone in parallel via `ffmpeg -f avfoundation -i :default`,
+    then performs a fast lossless `-c:v copy` mux into `recording.mov` on stop.
+    """
+
+    def __init__(
+        self,
+        bundle_dir: Path,
+        video_path: Path,
+        display: int,
+        with_mic: bool,
+        show_clicks: bool,
+    ) -> None:
+        self.bundle_dir = bundle_dir
+        self.video_path = video_path
+        self.mic_wav_path = bundle_dir / ".mic.wav"
+        self.display = display
+        self.with_mic = with_mic
+        self.show_clicks = show_clicks
+
+        self.ffmpeg_bin = find_media_tool("ffmpeg") if with_mic else None
+        self.ffprobe_bin = find_media_tool("ffprobe") if with_mic else None
+        self.use_external_mic = bool(with_mic and self.ffmpeg_bin)
+
+        self.rec_proc: subprocess.Popen[bytes] | None = None
+        self.mic_proc: subprocess.Popen[bytes] | None = None
+        self.audio_mode: str = "none"
+
+    @property
+    def pid(self) -> int | None:
+        return self.rec_proc.pid if self.rec_proc is not None else None
+
+    def start(self) -> None:
+        self.bundle_dir.mkdir(parents=True, exist_ok=True)
+        # Start external mic capture first so AVFoundation initializes before video begins.
+        if self.use_external_mic and self.ffmpeg_bin:
+            try:
+                self.mic_proc = subprocess.Popen(
+                    build_ffmpeg_mic_cmd(self.ffmpeg_bin, self.mic_wav_path),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                )
+            except OSError as exc:
+                log(f"WARN failed to launch ffmpeg mic capture ({exc}); falling back to screencapture -g")
+                self.mic_proc = None
+                self.use_external_mic = False
+
+        cmd = build_screencapture_cmd(
+            self.display,
+            self.video_path,
+            show_clicks=self.show_clicks,
+            with_mic=self.with_mic,
+            use_external_mic=self.use_external_mic,
+            with_system_audio=True,
+        )
+        self.rec_proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        if not self.with_mic:
+            self.audio_mode = "none"
+        elif self.use_external_mic:
+            self.audio_mode = "ffmpeg_mic+system_audio"
+        else:
+            self.audio_mode = "screencapture_g_fallback"
+
+    def is_alive(self) -> bool:
+        return self.rec_proc is not None and self.rec_proc.poll() is None
+
+    def _stop_proc(self, proc: subprocess.Popen[bytes] | None, timeout: float) -> tuple[int | None, str]:
+        if proc is None:
+            return None, ""
+        err_text = ""
+        if proc.poll() is None:
+            try:
+                proc.send_signal(signal.SIGINT)
+                _, stderr_bytes = proc.communicate(timeout=timeout)
+                err_text = (stderr_bytes or b"").decode("utf-8", "ignore").strip()
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=4)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2)
+            return proc.returncode, err_text
+        if proc.stderr:
+            err_text = proc.stderr.read().decode("utf-8", "ignore").strip()
+        return proc.returncode, err_text
+
+    def stop(self) -> tuple[int | None, str, bool]:
+        # 1. Finalize screencapture first so mic never clips the final moments.
+        rec_rc, err_text = self._stop_proc(self.rec_proc, timeout=12)
+        # 2. Stop parallel mic capture cleanly.
+        _mic_rc, mic_err = self._stop_proc(self.mic_proc, timeout=6)
+        if mic_err:
+            log(f"ffmpeg mic stderr: {mic_err}")
+
+        # 3. Fast stream-copy mux (`-c:v copy`) merging mic WAV (and system audio if present) into recording.mov.
+        mux_ok = False
+        if (
+            self.use_external_mic
+            and self.ffmpeg_bin
+            and self.video_path.exists()
+            and self.mic_wav_path.exists()
+            and self.mic_wav_path.stat().st_size > 1024
+        ):
+            has_sys = probe_has_audio_stream(self.video_path, self.ffprobe_bin)
+            self.audio_mode = "ffmpeg_mic+system_audio" if has_sys else "ffmpeg_mic_only"
+            muxed_path = self.bundle_dir / ".recording.muxed.mov"
+            mux_cmd = build_audio_mux_cmd(
+                self.ffmpeg_bin,
+                self.video_path,
+                self.mic_wav_path,
+                muxed_path,
+                has_system_audio=has_sys,
+            )
+            try:
+                res = subprocess.run(
+                    mux_cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    timeout=90,
+                )
+                if res.returncode == 0 and muxed_path.exists() and muxed_path.stat().st_size > 0:
+                    os.replace(muxed_path, self.video_path)
+                    mux_ok = True
+                    try:
+                        self.mic_wav_path.unlink()
+                    except OSError:
+                        pass
+                else:
+                    mux_err = (res.stderr or b"").decode("utf-8", "ignore").strip()
+                    log(f"WARN audio mux failed (rc={res.returncode}): {mux_err}; keeping original video and .mic.wav")
+                    if muxed_path.exists():
+                        try:
+                            muxed_path.unlink()
+                        except OSError:
+                            pass
+            except Exception as exc:
+                log(f"WARN audio mux exception: {exc}; keeping original video and .mic.wav")
+                if muxed_path.exists():
+                    try:
+                        muxed_path.unlink()
+                    except OSError:
+                        pass
+        elif self.mic_wav_path.exists():
+            # Mic file was empty/tiny (e.g. failed startup); clean up temp artifact.
+            try:
+                self.mic_wav_path.unlink()
+            except OSError:
+                pass
+        return rec_rc, err_text, mux_ok
+
+
 class CopilotRecordingSession:
     """Dedicated screen-recording + telemetry archive bundle for CopilotSkydive."""
 
@@ -443,27 +760,22 @@ class CopilotRecordingSession:
         self.meta_path = self.bundle_dir / "summary.meta.json"
         self.md_path = self.bundle_dir / "summary.md"
 
-        self.rec_proc: subprocess.Popen[bytes] | None = None
+        self.recorder = MacAudioVideoRecorder(
+            bundle_dir=self.bundle_dir,
+            video_path=self.video_path,
+            display=self.display,
+            with_mic=self.with_mic,
+            show_clicks=self.show_clicks,
+        )
         self.raw_event_lines: list[str] = []
         self.events: list[dict[str, Any]] = []
         self.seen_sids: set[str] = {self.sid}
 
     def start(self) -> None:
-        self.bundle_dir.mkdir(parents=True, exist_ok=True)
-        cmd = ["/usr/sbin/screencapture", "-v", "-C", "-x", "-D", str(self.display)]
-        if self.show_clicks:
-            cmd.append("-k")
-        if self.with_mic:
-            cmd.append("-g")
-        cmd.append(str(self.video_path))
-        self.rec_proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
+        self.recorder.start()
         log(
             f"COPILOT SESSION START [{self.trigger_source}] sid={self.sid} "
-            f"rec_pid={self.rec_proc.pid} -> {self.bundle_dir}"
+            f"rec_pid={self.recorder.pid} audio={self.recorder.audio_mode} -> {self.bundle_dir}"
         )
         if self.notify_enabled:
             notify(
@@ -497,7 +809,7 @@ class CopilotRecordingSession:
             self.last_turn_end_mono = now_m
 
     def is_alive(self) -> bool:
-        return self.rec_proc is not None and self.rec_proc.poll() is None
+        return self.recorder.is_alive()
 
     def _copy_matching_frames(self) -> list[str]:
         copied: list[str] = []
@@ -542,26 +854,7 @@ class CopilotRecordingSession:
     def stop(self, reason: str) -> None:
         ended_epoch = time.time()
         duration = max(0.0, ended_epoch - self.started_epoch)
-        rec_rc = None
-        err_text = ""
-
-        if self.rec_proc is not None:
-            if self.rec_proc.poll() is None:
-                try:
-                    self.rec_proc.send_signal(signal.SIGINT)
-                    _, stderr_bytes = self.rec_proc.communicate(timeout=12)
-                    err_text = (stderr_bytes or b"").decode("utf-8", "ignore").strip()
-                except subprocess.TimeoutExpired:
-                    self.rec_proc.terminate()
-                    try:
-                        self.rec_proc.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        self.rec_proc.kill()
-                rec_rc = self.rec_proc.returncode
-            else:
-                rec_rc = self.rec_proc.returncode
-                if self.rec_proc.stderr:
-                    err_text = self.rec_proc.stderr.read().decode("utf-8", "ignore").strip()
+        rec_rc, err_text, audio_mux_ok = self.recorder.stop()
 
         if self.raw_event_lines:
             self.events_path.write_text(
@@ -594,6 +887,8 @@ class CopilotRecordingSession:
             "duration_sec": round(duration, 2),
             "display": self.display,
             "with_mic": self.with_mic,
+            "audio_mode": self.recorder.audio_mode,
+            "audio_mux_ok": audio_mux_ok,
             "show_clicks": self.show_clicks,
             "bundle_dir": str(self.bundle_dir),
             "video_path": str(self.video_path),
@@ -760,7 +1055,13 @@ class RecordingSession:
         self.meta_path = self.bundle_dir / "summary.meta.json"
         self.md_path = self.bundle_dir / "summary.md"
 
-        self.rec_proc: subprocess.Popen[bytes] | None = None
+        self.recorder = MacAudioVideoRecorder(
+            bundle_dir=self.bundle_dir,
+            video_path=self.video_path,
+            display=self.display,
+            with_mic=self.with_mic,
+            show_clicks=self.show_clicks,
+        )
         self.media_proc: subprocess.Popen[bytes] | None = None
         self.all_proc: subprocess.Popen[bytes] | None = None
         self.all_pty_master: int | None = None
@@ -768,20 +1069,8 @@ class RecordingSession:
         self.all_drain_thread: threading.Thread | None = None
 
     def start(self) -> None:
-        self.bundle_dir.mkdir(parents=True, exist_ok=True)
-
-        # 1. Start macOS native screencapture
-        cmd = ["/usr/sbin/screencapture", "-v", "-C", "-x", "-D", str(self.display)]
-        if self.show_clicks:
-            cmd.append("-k")
-        if self.with_mic:
-            cmd.append("-g")
-        cmd.append(str(self.video_path))
-        self.rec_proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
+        # 1. Start macOS native screencapture (+ parallel ffmpeg mic capture)
+        self.recorder.start()
 
         # Shared env for sd.sh so all outputs land inside self.bundle_dir
         sd_env = os.environ.copy()
@@ -838,7 +1127,7 @@ class RecordingSession:
 
         log(
             f"SESSION START [{self.trigger_source}] s={self.session_num} "
-            f"rec_pid={self.rec_proc.pid} "
+            f"rec_pid={self.recorder.pid} audio={self.recorder.audio_mode} "
             f"media_pid={self.media_proc.pid if self.media_proc else None} "
             f"all_pid={self.all_proc.pid if self.all_proc else None} "
             f"-> {self.bundle_dir}"
@@ -853,7 +1142,7 @@ class RecordingSession:
         self.last_activity_mono = time.monotonic()
 
     def is_alive(self) -> bool:
-        return self.rec_proc is not None and self.rec_proc.poll() is None
+        return self.recorder.is_alive()
 
     def _stop_sd_media(self) -> int | None:
         if self.media_proc is None:
@@ -902,27 +1191,9 @@ class RecordingSession:
     def stop(self, db_path: Path | None, reason: str) -> None:
         ended_epoch = time.time()
         duration = max(0.0, ended_epoch - self.started_epoch)
-        rec_rc = None
-        err_text = ""
 
-        # 1. Stop screencapture cleanly via SIGINT
-        if self.rec_proc is not None:
-            if self.rec_proc.poll() is None:
-                try:
-                    self.rec_proc.send_signal(signal.SIGINT)
-                    _, stderr_bytes = self.rec_proc.communicate(timeout=12)
-                    err_text = (stderr_bytes or b"").decode("utf-8", "ignore").strip()
-                except subprocess.TimeoutExpired:
-                    self.rec_proc.terminate()
-                    try:
-                        self.rec_proc.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        self.rec_proc.kill()
-                rec_rc = self.rec_proc.returncode
-            else:
-                rec_rc = self.rec_proc.returncode
-                if self.rec_proc.stderr:
-                    err_text = self.rec_proc.stderr.read().decode("utf-8", "ignore").strip()
+        # 1. Stop screencapture + parallel mic capture and mux cleanly
+        rec_rc, err_text, audio_mux_ok = self.recorder.stop()
 
         # 2. Stop sd.sh media and sd.sh all (triggers report.md/html/timeline.csv)
         media_rc = self._stop_sd_media()
@@ -948,6 +1219,8 @@ class RecordingSession:
             "duration_sec": round(duration, 2),
             "display": self.display,
             "with_mic": self.with_mic,
+            "audio_mode": self.recorder.audio_mode,
+            "audio_mux_ok": audio_mux_ok,
             "show_clicks": self.show_clicks,
             "bundle_dir": str(self.bundle_dir),
             "video_path": str(self.video_path),
