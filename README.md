@@ -51,10 +51,24 @@ This compiles `skydive-trace/probe/sdprobe` and `sdoverlay` with `swiftc -O` and
 skydive-auto-record start
 skydive-auto-record status
 skydive-auto-record stop
+skydive-auto-record compact --dry-run    # Preview legacy recordings eligible for HEVC compaction
+skydive-auto-record compact              # Compress existing non-HEVC recording.mov files in place
 ```
 
 - **Copilot Skydive** archives land in `~/Desktop/copilot-skydive-logs/copilot-auto-<sid>-<YYYYMMDD-HHMMSS>/` (`recording.mov`, sliced `events.jsonl`, `frames/`, `summary.md`, `summary.meta.json`).
 - **ChatGPT Skydive** archives land in `~/Desktop/skydive-logs/auto-s<N>-<YYYYMMDD-HHMMSS>/` (`recording.mov`, `sd.sh media` logs, `sd.sh all` network/HTTP/DB/probe/overlay/pcap session).
+- **Hardware HEVC Compression & Rolling Retention**: On macOS stop, recordings (both with mic and video-only) are compressed in a single `ffmpeg` pass with `hevc_videotoolbox` (`max_width=1440`, `12 fps`, `-q:v 45`, `-tag:v hvc1`, `64k` AAC, `+faststart`), automatically falling back to `-c:v copy` / original `recording.mov` if hardware encoding fails. Completed bundles older than 60s are automatically pruned oldest-first when an output directory exceeds `3.0 GB`.
+
+| Environment Variable | Default | Description |
+| --- | --- | --- |
+| `SKYDIVE_RECORD_COMPRESS` | `1` | Set to `0` to disable HEVC compression and keep lossless `-c:v copy`. |
+| `SKYDIVE_RECORD_MAX_WIDTH` | `1440` | Max video width via `scale='min(<W>,iw)':-2` (never upscales; keeps even dimensions). |
+| `SKYDIVE_RECORD_FPS` | `12` | Output frame rate for compressed recordings. |
+| `SKYDIVE_RECORD_HEVC_QUALITY` | `45` | VideoToolbox HEVC quality (`-q:v`, `1`–`100`). |
+| `SKYDIVE_RECORD_AUDIO_BITRATE` | `64k` | AAC audio bitrate for compressed recordings. |
+| `SKYDIVE_RECORD_MAX_GB` | `3.0` | Rolling disk cap in GB per output directory (`0` disables automatic pruning). |
+
+- **Compacting Existing Archives (`compact`)**: `skydive-auto-record compact [--dir <PATH>] [--min-mb 3.0] [--dry-run]` scans both `~/Desktop/copilot-skydive-logs` and `~/Desktop/skydive-logs` by default, skips files modified in the last 30s or already encoded as `hevc` (100% idempotent), validates duration and size via `ffprobe` before atomic replacement, and updates `summary.meta.json`.
 
 > Override `sd.sh` path with `--sd-sh <path>` or `SKYDIVE_SD_SH=<path>`. By default, `bin/skydive-auto-record` automatically resolves `../skydive-observe/sd.sh` relative to itself.
 

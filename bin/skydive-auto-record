@@ -35,12 +35,14 @@ import select
 import shutil
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
 import time
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 DEFAULT_DB_GLOB = os.path.expanduser(
     "~/Library/Application Support/com.openai.sky.dive/Tasks/*/primary.sqlite3"
@@ -50,6 +52,127 @@ DEFAULT_COPILOT_TELEMETRY_DIR = os.path.expanduser(
     "~/Library/Application Support/CopilotSkydive/telemetry"
 )
 DEFAULT_COPILOT_OUT_DIR = os.path.expanduser("~/Desktop/copilot-skydive-logs")
+
+DEFAULT_RECORD_COMPRESS = True
+DEFAULT_RECORD_MAX_WIDTH = 1440
+DEFAULT_RECORD_FPS = 12
+DEFAULT_RECORD_HEVC_QUALITY = 45
+DEFAULT_RECORD_AUDIO_BITRATE = "64k"
+DEFAULT_RECORD_MAX_GB = 3.0
+BUNDLE_DIR_PREFIXES = ("auto-", "copilot-auto-")
+
+
+class CompressionConfig(NamedTuple):
+    enabled: bool = DEFAULT_RECORD_COMPRESS
+    max_width: int = DEFAULT_RECORD_MAX_WIDTH
+    fps: int = DEFAULT_RECORD_FPS
+    hevc_quality: int = DEFAULT_RECORD_HEVC_QUALITY
+    audio_bitrate: str = DEFAULT_RECORD_AUDIO_BITRATE
+
+    @property
+    def video_filter(self) -> str:
+        return f"scale='min({self.max_width},iw)':-2,fps={self.fps}"
+
+
+class CompactSummary:
+    def __init__(
+        self,
+        *,
+        scanned: int = 0,
+        compacted: int = 0,
+        dry_run_candidates: int = 0,
+        skipped_hevc: int = 0,
+        skipped_small: int = 0,
+        skipped_recent: int = 0,
+        skipped_not_smaller: int = 0,
+        failed: int = 0,
+        bytes_before: int = 0,
+        bytes_after: int = 0,
+    ) -> None:
+        self.scanned = scanned
+        self.compacted = compacted
+        self.dry_run_candidates = dry_run_candidates
+        self.skipped_hevc = skipped_hevc
+        self.skipped_small = skipped_small
+        self.skipped_recent = skipped_recent
+        self.skipped_not_smaller = skipped_not_smaller
+        self.failed = failed
+        self.bytes_before = bytes_before
+        self.bytes_after = bytes_after
+
+    @property
+    def bytes_saved(self) -> int:
+        return max(0, self.bytes_before - self.bytes_after)
+
+
+def _parse_bool_env(raw: str | None, default: bool) -> bool:
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
+def _parse_int_env(
+    raw: str | None, default: int, *, minimum: int = 1, maximum: int | None = None
+) -> int:
+    if raw is None or not raw.strip():
+        return default
+    try:
+        val = int(raw.strip())
+    except ValueError:
+        return default
+    if val < minimum or (maximum is not None and val > maximum):
+        return default
+    return val
+
+
+def load_compression_config(
+    env: Mapping[str, str] | None = None,
+) -> CompressionConfig:
+    source = os.environ if env is None else env
+    enabled = _parse_bool_env(
+        source.get("SKYDIVE_RECORD_COMPRESS"), DEFAULT_RECORD_COMPRESS
+    )
+    max_width = _parse_int_env(
+        source.get("SKYDIVE_RECORD_MAX_WIDTH"),
+        DEFAULT_RECORD_MAX_WIDTH,
+        minimum=16,
+    )
+    fps = _parse_int_env(
+        source.get("SKYDIVE_RECORD_FPS"),
+        DEFAULT_RECORD_FPS,
+        minimum=1,
+    )
+    hevc_quality = _parse_int_env(
+        source.get("SKYDIVE_RECORD_HEVC_QUALITY"),
+        DEFAULT_RECORD_HEVC_QUALITY,
+        minimum=1,
+        maximum=100,
+    )
+    audio_bitrate = (
+        source.get("SKYDIVE_RECORD_AUDIO_BITRATE") or ""
+    ).strip() or DEFAULT_RECORD_AUDIO_BITRATE
+    return CompressionConfig(
+        enabled=enabled,
+        max_width=max_width,
+        fps=fps,
+        hevc_quality=hevc_quality,
+        audio_bitrate=audio_bitrate,
+    )
+
+
+def load_max_disk_bytes(env: Mapping[str, str] | None = None) -> int:
+    source = os.environ if env is None else env
+    raw = source.get("SKYDIVE_RECORD_MAX_GB")
+    if raw is None or not raw.strip():
+        gb = DEFAULT_RECORD_MAX_GB
+    else:
+        try:
+            gb = float(raw.strip())
+        except ValueError:
+            gb = DEFAULT_RECORD_MAX_GB
+    if gb <= 0:
+        return 0
+    return int(gb * (1024 ** 3))
 def _resolve_default_sd_sh() -> str:
     env_override = os.environ.get("SKYDIVE_SD_SH", "").strip()
     if env_override:
@@ -469,8 +592,27 @@ def build_audio_mux_cmd(
     out_path: Path,
     *,
     has_system_audio: bool,
+    compress: bool | None = None,
+    config: CompressionConfig | None = None,
 ) -> list[str]:
+    cfg = config if config is not None else load_compression_config()
+    use_compress = cfg.enabled if compress is None else compress
+    video_args = (
+        [
+            "-vf",
+            cfg.video_filter,
+            "-c:v",
+            "hevc_videotoolbox",
+            "-q:v",
+            str(cfg.hevc_quality),
+            "-tag:v",
+            "hvc1",
+        ]
+        if use_compress
+        else ["-c:v", "copy"]
+    )
     if has_system_audio:
+        audio_bitrate = cfg.audio_bitrate if use_compress else "160k"
         return [
             ffmpeg_bin,
             "-y",
@@ -487,12 +629,11 @@ def build_audio_mux_cmd(
             "0:v:0",
             "-map",
             "[aout]",
-            "-c:v",
-            "copy",
+            *video_args,
             "-c:a",
             "aac",
             "-b:a",
-            "160k",
+            audio_bitrate,
             "-ar",
             "48000",
             "-ac",
@@ -501,6 +642,7 @@ def build_audio_mux_cmd(
             "+faststart",
             str(out_path),
         ]
+    audio_bitrate = cfg.audio_bitrate if use_compress else "128k"
     return [
         ffmpeg_bin,
         "-y",
@@ -515,17 +657,54 @@ def build_audio_mux_cmd(
         "0:v:0",
         "-map",
         "1:a:0",
-        "-c:v",
-        "copy",
+        *video_args,
         "-c:a",
         "aac",
         "-b:a",
-        "128k",
+        audio_bitrate,
         "-ar",
         "48000",
         "-ac",
         "1",
         "-shortest",
+        "-movflags",
+        "+faststart",
+        str(out_path),
+    ]
+
+
+def build_video_compress_cmd(
+    ffmpeg_bin: str,
+    video_path: Path,
+    out_path: Path,
+    *,
+    config: CompressionConfig | None = None,
+) -> list[str]:
+    cfg = config if config is not None else load_compression_config()
+    return [
+        ffmpeg_bin,
+        "-y",
+        "-nostdin",
+        "-v",
+        "error",
+        "-i",
+        str(video_path),
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a?",
+        "-vf",
+        cfg.video_filter,
+        "-c:v",
+        "hevc_videotoolbox",
+        "-q:v",
+        str(cfg.hevc_quality),
+        "-tag:v",
+        "hvc1",
+        "-c:a",
+        "aac",
+        "-b:a",
+        cfg.audio_bitrate,
         "-movflags",
         "+faststart",
         str(out_path),
@@ -559,6 +738,407 @@ def probe_has_audio_stream(video_path: Path, ffprobe_bin: str | None = None) -> 
         return False
 
 
+def probe_video_info(
+    video_path: Path, ffprobe_bin: str | None = None
+) -> dict[str, Any] | None:
+    tool = ffprobe_bin or find_media_tool("ffprobe")
+    if not tool or not video_path.exists():
+        return None
+    try:
+        raw = subprocess.check_output(
+            [
+                tool,
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=codec_name,width,height,duration:format=duration,size",
+                "-of",
+                "json",
+                str(video_path),
+            ],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=15,
+        )
+        parsed = json.loads(raw)
+    except Exception:
+        return None
+
+    streams = parsed.get("streams") if isinstance(parsed, dict) else None
+    if not isinstance(streams, list) or not streams or not isinstance(streams[0], dict):
+        return None
+    stream = streams[0]
+    fmt = parsed.get("format") if isinstance(parsed.get("format"), dict) else {}
+
+    def _to_float(val: Any) -> float:
+        try:
+            f = float(val)
+            return f if f > 0 else 0.0
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _to_int(val: Any) -> int:
+        try:
+            return int(val)
+        except (TypeError, ValueError):
+            return 0
+
+    duration = _to_float(stream.get("duration")) or _to_float(fmt.get("duration"))
+    size = _to_int(fmt.get("size"))
+    if size <= 0:
+        try:
+            size = video_path.stat().st_size
+        except OSError:
+            size = 0
+    return {
+        "codec_name": str(stream.get("codec_name") or "").strip().lower(),
+        "width": _to_int(stream.get("width")),
+        "height": _to_int(stream.get("height")),
+        "duration": duration,
+        "size": size,
+    }
+
+
+def _unlink_quiet(path: Path) -> None:
+    try:
+        if path.exists() or path.is_symlink():
+            path.unlink()
+    except OSError:
+        pass
+
+
+def _run_ffmpeg_to_tmp(
+    cmd: list[str], tmp_path: Path, *, timeout: float
+) -> tuple[bool, str]:
+    _unlink_quiet(tmp_path)
+    try:
+        res = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+        )
+    except Exception as exc:
+        _unlink_quiet(tmp_path)
+        return False, str(exc)
+
+    if res.returncode == 0 and tmp_path.exists():
+        try:
+            if tmp_path.stat().st_size > 0:
+                return True, ""
+        except OSError:
+            pass
+    err = (res.stderr or b"").decode("utf-8", "ignore").strip()
+    _unlink_quiet(tmp_path)
+    return False, err or f"rc={res.returncode} (missing or empty output)"
+
+
+def _hevc_timeout_for_bytes(size_bytes: int, *, min_sec: int = 180, max_sec: int = 1800) -> int:
+    mb = max(0, size_bytes) / (1024 * 1024)
+    return max(min_sec, min(max_sec, int(mb * 2) + 120))
+
+
+def _is_bundle_dir(path: Path) -> bool:
+    return (
+        path.is_dir()
+        and not path.is_symlink()
+        and path.name.startswith(BUNDLE_DIR_PREFIXES)
+    )
+
+
+def _bundle_size_and_mtime(bundle_dir: Path) -> tuple[int, float]:
+    total_size = 0
+    latest_mtime = bundle_dir.stat().st_mtime
+    for root, _dirs, files in os.walk(bundle_dir, followlinks=False):
+        try:
+            root_mtime = os.lstat(root).st_mtime
+            if root_mtime > latest_mtime:
+                latest_mtime = root_mtime
+        except OSError:
+            pass
+        for fname in files:
+            fpath = os.path.join(root, fname)
+            try:
+                st = os.lstat(fpath)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            total_size += st.st_size
+            if st.st_mtime > latest_mtime:
+                latest_mtime = st.st_mtime
+    return total_size, latest_mtime
+
+
+def prune_old_bundles(
+    out_root: Path,
+    max_bytes: int,
+    active_bundle: Path | None = None,
+    min_age_seconds: float = 60.0,
+) -> list[Path]:
+    """Delete oldest completed bundle dirs until total size in out_root <= max_bytes."""
+    if max_bytes <= 0 or not out_root.is_dir():
+        return []
+
+    active_resolved: Path | None = None
+    if active_bundle is not None:
+        try:
+            active_resolved = active_bundle.resolve()
+        except OSError:
+            active_resolved = active_bundle
+
+    try:
+        children = list(out_root.iterdir())
+    except OSError:
+        return []
+
+    entries: list[tuple[float, str, Path, int]] = []
+    total_bytes = 0
+    for child in children:
+        if not _is_bundle_dir(child):
+            continue
+        try:
+            size, mtime = _bundle_size_and_mtime(child)
+        except OSError:
+            continue
+        total_bytes += size
+        entries.append((mtime, child.name, child, size))
+
+    if total_bytes <= max_bytes:
+        return []
+
+    entries.sort(key=lambda item: (item[0], item[1]))
+    now = time.time()
+    pruned: list[Path] = []
+
+    for mtime, _name, bundle, size in entries:
+        if total_bytes <= max_bytes:
+            break
+        if active_resolved is not None:
+            try:
+                if bundle.resolve() == active_resolved:
+                    continue
+            except OSError:
+                if bundle == active_bundle:
+                    continue
+        if (now - mtime) < min_age_seconds:
+            continue
+        try:
+            shutil.rmtree(bundle)
+        except OSError as exc:
+            log(f"WARN failed pruning old bundle {bundle}: {exc}")
+            continue
+        total_bytes -= size
+        pruned.append(bundle)
+        log(
+            f"PRUNE old bundle {bundle.name} ({size / (1024 * 1024):.2f} MB) "
+            f"[remaining={max(0, total_bytes) / (1024 ** 3):.2f} GB / cap={max_bytes / (1024 ** 3):.2f} GB]"
+        )
+
+    return pruned
+
+
+def _update_bundle_meta_video_bytes(
+    meta_path: Path, *, orig_bytes: int, new_bytes: int
+) -> bool:
+    if not meta_path.is_file():
+        return False
+    try:
+        orig_stat = meta_path.stat()
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        log(f"WARN failed reading {meta_path}: {exc}")
+        return False
+    if not isinstance(data, dict):
+        return False
+    data.setdefault("video_raw_bytes", orig_bytes)
+    data["video_bytes"] = new_bytes
+    data["video_compressed"] = True
+    tmp_meta = meta_path.parent / f".{meta_path.name}.tmp"
+    try:
+        tmp_meta.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        os.replace(tmp_meta, meta_path)
+        try:
+            os.utime(meta_path, (orig_stat.st_atime, orig_stat.st_mtime))
+        except OSError:
+            pass
+        return True
+    except OSError as exc:
+        log(f"WARN failed updating {meta_path}: {exc}")
+        _unlink_quiet(tmp_meta)
+        return False
+
+
+def compact_recordings(
+    dirs: Sequence[Path],
+    *,
+    min_mb: float = 3.0,
+    dry_run: bool = False,
+    min_age_seconds: float = 30.0,
+    config: CompressionConfig | None = None,
+    ffmpeg_bin: str | None = None,
+    ffprobe_bin: str | None = None,
+) -> CompactSummary:
+    """Idempotently compress non-HEVC recording.mov files in target directories."""
+    cfg = config if config is not None else load_compression_config()
+    probe_tool = ffprobe_bin or find_media_tool("ffprobe")
+    if not probe_tool:
+        raise RuntimeError("ffprobe not found in PATH")
+    enc_tool = ffmpeg_bin or find_media_tool("ffmpeg")
+    if not dry_run and not enc_tool:
+        raise RuntimeError("ffmpeg not found in PATH")
+
+    min_bytes = max(0, int(min_mb * 1024 * 1024))
+    summary = CompactSummary()
+
+    seen_roots: set[Path] = set()
+    seen_files: set[Path] = set()
+    candidates: list[Path] = []
+    for raw_dir in dirs:
+        root = Path(os.path.expanduser(str(raw_dir)))
+        if not root.is_dir():
+            continue
+        try:
+            resolved_root = root.resolve()
+        except OSError:
+            resolved_root = root
+        if resolved_root in seen_roots:
+            continue
+        seen_roots.add(resolved_root)
+        for mov in sorted(root.rglob("recording.mov")):
+            if mov.is_symlink() or not mov.is_file():
+                continue
+            try:
+                resolved_mov = mov.resolve()
+            except OSError:
+                resolved_mov = mov
+            if resolved_mov in seen_files:
+                continue
+            seen_files.add(resolved_mov)
+            candidates.append(mov)
+
+    for video_path in candidates:
+        summary.scanned += 1
+        try:
+            st = video_path.stat()
+        except OSError:
+            summary.failed += 1
+            continue
+
+        if (time.time() - st.st_mtime) < min_age_seconds:
+            summary.skipped_recent += 1
+            continue
+
+        if st.st_size < min_bytes:
+            summary.skipped_small += 1
+            continue
+
+        info = probe_video_info(video_path, probe_tool)
+        if info is None:
+            log(f"WARN compact skipping unreadable video {video_path}")
+            summary.failed += 1
+            continue
+
+        if info["codec_name"] == "hevc":
+            summary.skipped_hevc += 1
+            continue
+
+        if dry_run:
+            summary.dry_run_candidates += 1
+            summary.bytes_before += st.st_size
+            summary.bytes_after += st.st_size
+            print(
+                f"[dry-run] WOULD COMPACT {video_path} "
+                f"({st.st_size / (1024 * 1024):.2f} MB, codec={info['codec_name'] or 'unknown'})",
+                flush=True,
+            )
+            continue
+
+        assert enc_tool is not None
+        parent_stat = None
+        try:
+            parent_stat = video_path.parent.stat()
+        except OSError:
+            pass
+        tmp_path = video_path.parent / ".recording.compact.hevc.mov"
+        cmd = build_video_compress_cmd(enc_tool, video_path, tmp_path, config=cfg)
+        timeout = _hevc_timeout_for_bytes(st.st_size, min_sec=300, max_sec=3600)
+        ok, err = _run_ffmpeg_to_tmp(cmd, tmp_path, timeout=timeout)
+        if not ok:
+            log(f"WARN compact failed for {video_path}: {err}")
+            summary.failed += 1
+            continue
+
+        try:
+            new_bytes = tmp_path.stat().st_size
+        except OSError:
+            _unlink_quiet(tmp_path)
+            summary.failed += 1
+            continue
+
+        new_info = probe_video_info(tmp_path, probe_tool)
+        orig_dur = float(info.get("duration") or 0.0)
+        new_dur = float(new_info.get("duration") or 0.0) if new_info else 0.0
+        duration_ok = new_dur > 0.0 and (orig_dur < 2.0 or new_dur >= orig_dur * 0.5)
+        if not new_info or new_info.get("codec_name") != "hevc" or not duration_ok:
+            log(
+                f"WARN compact validation failed for {video_path} "
+                f"(codec={new_info.get('codec_name') if new_info else None}, dur={new_dur:.2f}s vs {orig_dur:.2f}s); keeping original"
+            )
+            _unlink_quiet(tmp_path)
+            summary.failed += 1
+            continue
+
+        if new_bytes >= st.st_size:
+            log(
+                f"SKIP compact {video_path}: compressed ({new_bytes} B) >= original ({st.st_size} B)"
+            )
+            _unlink_quiet(tmp_path)
+            summary.skipped_not_smaller += 1
+            continue
+
+        try:
+            os.replace(tmp_path, video_path)
+        except OSError as exc:
+            _unlink_quiet(tmp_path)
+            log(f"WARN failed replacing {video_path}: {exc}")
+            summary.failed += 1
+            continue
+
+        try:
+            os.utime(video_path, (st.st_atime, st.st_mtime))
+        except OSError:
+            pass
+
+        _update_bundle_meta_video_bytes(
+            video_path.parent / "summary.meta.json",
+            orig_bytes=st.st_size,
+            new_bytes=new_bytes,
+        )
+        if parent_stat is not None:
+            try:
+                os.utime(video_path.parent, (parent_stat.st_atime, parent_stat.st_mtime))
+            except OSError:
+                pass
+
+        summary.compacted += 1
+        summary.bytes_before += st.st_size
+        summary.bytes_after += new_bytes
+        pct = (1.0 - new_bytes / st.st_size) * 100.0
+        print(
+            f"COMPACT {video_path}: {st.st_size / (1024 * 1024):.2f} MB -> "
+            f"{new_bytes / (1024 * 1024):.2f} MB (-{pct:.1f}%)",
+            flush=True,
+        )
+
+    return summary
+
+
 class MacAudioVideoRecorder:
     """Reliable macOS screen + system audio + live mic recorder.
 
@@ -566,7 +1146,8 @@ class MacAudioVideoRecorder:
     microphone samples after CoreAudio route changes when using `screencapture -g`:
     records 4K60 screen + system audio via `screencapture -v -A` while capturing
     the current default macOS microphone in parallel via `ffmpeg -f avfoundation -i :default`,
-    then performs a fast lossless `-c:v copy` mux into `recording.mov` on stop.
+    then performs a single-pass Apple Silicon hardware HEVC compress + audio mux
+    into `recording.mov` on stop (with automatic fallback to `-c:v copy` if HEVC fails).
     """
 
     def __init__(
@@ -576,6 +1157,7 @@ class MacAudioVideoRecorder:
         display: int,
         with_mic: bool,
         show_clicks: bool,
+        compression_config: CompressionConfig | None = None,
     ) -> None:
         self.bundle_dir = bundle_dir
         self.video_path = video_path
@@ -584,13 +1166,20 @@ class MacAudioVideoRecorder:
         self.with_mic = with_mic
         self.show_clicks = show_clicks
 
-        self.ffmpeg_bin = find_media_tool("ffmpeg") if with_mic else None
-        self.ffprobe_bin = find_media_tool("ffprobe") if with_mic else None
+        self.ffmpeg_bin = find_media_tool("ffmpeg")
+        self.ffprobe_bin = find_media_tool("ffprobe")
         self.use_external_mic = bool(with_mic and self.ffmpeg_bin)
+        self.compression_config = (
+            compression_config
+            if compression_config is not None
+            else load_compression_config()
+        )
 
         self.rec_proc: subprocess.Popen[bytes] | None = None
         self.mic_proc: subprocess.Popen[bytes] | None = None
         self.audio_mode: str = "none"
+        self.video_compressed: bool = False
+        self.raw_video_bytes: int = 0
 
     @property
     def pid(self) -> int | None:
@@ -664,61 +1253,122 @@ class MacAudioVideoRecorder:
         if mic_err:
             log(f"ffmpeg mic stderr: {mic_err}")
 
-        # 3. Fast stream-copy mux (`-c:v copy`) merging mic WAV (and system audio if present) into recording.mov.
+        self.video_compressed = False
+        try:
+            self.raw_video_bytes = (
+                self.video_path.stat().st_size if self.video_path.exists() else 0
+            )
+        except OSError:
+            self.raw_video_bytes = 0
+
+        # 3. Single-pass hardware HEVC compress + audio mux (or video-only HEVC compress),
+        #    with automatic fallback to lossless `-c:v copy` or original `recording.mov`.
         mux_ok = False
+        has_valid_mic = False
+        if self.mic_wav_path.exists():
+            try:
+                has_valid_mic = self.mic_wav_path.stat().st_size > 1024
+            except OSError:
+                has_valid_mic = False
+
         if (
             self.use_external_mic
             and self.ffmpeg_bin
             and self.video_path.exists()
-            and self.mic_wav_path.exists()
-            and self.mic_wav_path.stat().st_size > 1024
+            and has_valid_mic
         ):
             has_sys = probe_has_audio_stream(self.video_path, self.ffprobe_bin)
             self.audio_mode = "ffmpeg_mic+system_audio" if has_sys else "ffmpeg_mic_only"
             muxed_path = self.bundle_dir / ".recording.muxed.mov"
-            mux_cmd = build_audio_mux_cmd(
-                self.ffmpeg_bin,
-                self.video_path,
-                self.mic_wav_path,
-                muxed_path,
-                has_system_audio=has_sys,
-            )
-            try:
-                res = subprocess.run(
-                    mux_cmd,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.PIPE,
-                    timeout=90,
+
+            def _try_mux(*, compress: bool, timeout: float) -> tuple[bool, str]:
+                cmd = build_audio_mux_cmd(
+                    self.ffmpeg_bin,  # type: ignore[arg-type]
+                    self.video_path,
+                    self.mic_wav_path,
+                    muxed_path,
+                    has_system_audio=has_sys,
+                    compress=compress,
+                    config=self.compression_config,
                 )
-                if res.returncode == 0 and muxed_path.exists() and muxed_path.stat().st_size > 0:
+                ok, err = _run_ffmpeg_to_tmp(cmd, muxed_path, timeout=timeout)
+                if not ok:
+                    return False, err
+                try:
                     os.replace(muxed_path, self.video_path)
+                except OSError as exc:
+                    _unlink_quiet(muxed_path)
+                    return False, str(exc)
+                return True, ""
+
+            if self.compression_config.enabled:
+                hevc_timeout = _hevc_timeout_for_bytes(self.raw_video_bytes)
+                ok, err = _try_mux(compress=True, timeout=hevc_timeout)
+                if ok:
                     mux_ok = True
-                    try:
-                        self.mic_wav_path.unlink()
-                    except OSError:
-                        pass
+                    self.video_compressed = True
+                    _unlink_quiet(self.mic_wav_path)
                 else:
-                    mux_err = (res.stderr or b"").decode("utf-8", "ignore").strip()
-                    log(f"WARN audio mux failed (rc={res.returncode}): {mux_err}; keeping original video and .mic.wav")
-                    if muxed_path.exists():
-                        try:
-                            muxed_path.unlink()
-                        except OSError:
-                            pass
-            except Exception as exc:
-                log(f"WARN audio mux exception: {exc}; keeping original video and .mic.wav")
-                if muxed_path.exists():
+                    log(
+                        f"WARN HEVC audio mux failed ({err}); falling back to -c:v copy"
+                    )
+                    fb_ok, fb_err = _try_mux(compress=False, timeout=90)
+                    if fb_ok:
+                        mux_ok = True
+                        self.video_compressed = False
+                        _unlink_quiet(self.mic_wav_path)
+                    else:
+                        log(
+                            f"WARN fallback -c:v copy audio mux failed ({fb_err}); "
+                            "keeping original video and .mic.wav"
+                        )
+            else:
+                ok, err = _try_mux(compress=False, timeout=90)
+                if ok:
+                    mux_ok = True
+                    self.video_compressed = False
+                    _unlink_quiet(self.mic_wav_path)
+                else:
+                    log(
+                        f"WARN audio mux failed ({err}); keeping original video and .mic.wav"
+                    )
+        else:
+            if self.mic_wav_path.exists():
+                # Mic file was empty/tiny (e.g. failed startup); clean up temp artifact.
+                _unlink_quiet(self.mic_wav_path)
+
+            if (
+                self.compression_config.enabled
+                and self.ffmpeg_bin
+                and self.video_path.exists()
+                and self.raw_video_bytes > 0
+            ):
+                compressed_path = self.bundle_dir / ".recording.hevc.mov"
+                comp_cmd = build_video_compress_cmd(
+                    self.ffmpeg_bin,
+                    self.video_path,
+                    compressed_path,
+                    config=self.compression_config,
+                )
+                hevc_timeout = _hevc_timeout_for_bytes(self.raw_video_bytes)
+                ok, err = _run_ffmpeg_to_tmp(
+                    comp_cmd, compressed_path, timeout=hevc_timeout
+                )
+                if ok:
                     try:
-                        muxed_path.unlink()
-                    except OSError:
-                        pass
-        elif self.mic_wav_path.exists():
-            # Mic file was empty/tiny (e.g. failed startup); clean up temp artifact.
-            try:
-                self.mic_wav_path.unlink()
-            except OSError:
-                pass
+                        os.replace(compressed_path, self.video_path)
+                        self.video_compressed = True
+                    except OSError as exc:
+                        _unlink_quiet(compressed_path)
+                        log(
+                            f"WARN failed replacing compressed video ({exc}); "
+                            "keeping original recording.mov"
+                        )
+                else:
+                    log(
+                        f"WARN HEVC video compression failed ({err}); "
+                        "keeping original recording.mov"
+                    )
         return rec_rc, err_text, mux_ok
 
 
@@ -893,6 +1543,8 @@ class CopilotRecordingSession:
             "bundle_dir": str(self.bundle_dir),
             "video_path": str(self.video_path),
             "video_bytes": size_bytes,
+            "video_raw_bytes": self.recorder.raw_video_bytes,
+            "video_compressed": self.recorder.video_compressed,
             "screencapture_rc": rec_rc,
             "screencapture_stderr": err_text,
             "event_count": len(self.events),
@@ -929,9 +1581,9 @@ class CopilotRecordingSession:
 
         log(
             f"COPILOT SESSION STOP  sid={self.sid} dur={duration:.1f}s "
-            f"video={size_bytes / (1024 * 1024):.2f}MB rec_rc={rec_rc} "
-            f"events={len(self.events)} tools={len(tool_calls)} frames={len(copied_frames)} "
-            f"reason={reason}"
+            f"video={size_bytes / (1024 * 1024):.2f}MB compressed={self.recorder.video_compressed} "
+            f"rec_rc={rec_rc} events={len(self.events)} tools={len(tool_calls)} "
+            f"frames={len(copied_frames)} reason={reason}"
         )
         if err_text:
             log(f"screencapture stderr: {err_text}")
@@ -940,6 +1592,9 @@ class CopilotRecordingSession:
                 "Copilot Skydive 录屏与遥测已保存",
                 f"{self.bundle_dir.name} ({duration:.1f}s, {size_bytes / (1024 * 1024):.1f} MB)",
             )
+        max_bytes = load_max_disk_bytes()
+        if max_bytes > 0:
+            prune_old_bundles(self.out_root, max_bytes, active_bundle=self.bundle_dir)
 
 
 class MediaTriggerMonitor:
@@ -1225,6 +1880,8 @@ class RecordingSession:
             "bundle_dir": str(self.bundle_dir),
             "video_path": str(self.video_path),
             "video_bytes": size_bytes,
+            "video_raw_bytes": self.recorder.raw_video_bytes,
+            "video_compressed": self.recorder.video_compressed,
             "screencapture_rc": rec_rc,
             "screencapture_stderr": err_text,
             "sd_media_rc": media_rc,
@@ -1268,8 +1925,8 @@ class RecordingSession:
 
         log(
             f"SESSION STOP  s={self.session_num} dur={duration:.1f}s "
-            f"video={size_bytes / (1024 * 1024):.2f}MB rec_rc={rec_rc} "
-            f"media_rc={media_rc} all_rc={all_rc} reason={reason} "
+            f"video={size_bytes / (1024 * 1024):.2f}MB compressed={self.recorder.video_compressed} "
+            f"rec_rc={rec_rc} media_rc={media_rc} all_rc={all_rc} reason={reason} "
             f"tasks={len(details['tasks'])}"
         )
         if err_text:
@@ -1279,6 +1936,9 @@ class RecordingSession:
                 "Skydive 采集与报告已保存",
                 f"{self.bundle_dir.name} ({duration:.1f}s, {size_bytes / (1024 * 1024):.1f} MB)",
             )
+        max_bytes = load_max_disk_bytes()
+        if max_bytes > 0:
+            prune_old_bundles(self.out_root, max_bytes, active_bundle=self.bundle_dir)
 
 
 def run_watcher(args: argparse.Namespace) -> int:
@@ -1313,12 +1973,17 @@ def run_watcher(args: argparse.Namespace) -> int:
     if copilot_watcher is not None:
         copilot_watcher.prime_baseline()
 
+    comp_cfg = load_compression_config()
+    max_disk_bytes = load_max_disk_bytes()
     log(f"Watching ChatGPT Skydive DB: {db_path or '(not found yet, will keep checking)'}")
     log(
         f"ChatGPT output root: {out_dir} | sd.sh={sd_sh_path} "
         f"(media={not args.no_sd_media}, all={not args.no_sd_all}, bpf_no_sudo={_bpf_writable()}) "
         f"| display={args.display} | mic={not args.no_mic} | clicks={not args.no_clicks} "
-        f"| idle_timeout={args.idle_timeout}s"
+        f"| idle_timeout={args.idle_timeout}s "
+        f"| compress={'hevc' if comp_cfg.enabled else 'off'} "
+        f"(max_w={comp_cfg.max_width}, fps={comp_cfg.fps}, q={comp_cfg.hevc_quality}, audio={comp_cfg.audio_bitrate}) "
+        f"| max_gb={max_disk_bytes / (1024 ** 3):.2f}"
     )
     if copilot_enabled:
         log(
@@ -1583,6 +2248,8 @@ def read_running_pid() -> int | None:
 def cmd_status(_args: argparse.Namespace) -> int:
     pid = read_running_pid()
     db_path = find_latest_db()
+    comp_cfg = load_compression_config()
+    max_gb = load_max_disk_bytes() / (1024 ** 3)
     if pid:
         print(f"RUNNING (pid={pid})")
     else:
@@ -1592,8 +2259,61 @@ def cmd_status(_args: argparse.Namespace) -> int:
     print(f"Copilot telemetry dir: {DEFAULT_COPILOT_TELEMETRY_DIR}")
     print(f"Copilot output dir: {DEFAULT_COPILOT_OUT_DIR} (prefix=copilot-auto-*)")
     print(f"CopilotSkydive running: {'yes' if _copilot_skydive_running() else 'no'}")
+    print(
+        f"Compression: {'HEVC' if comp_cfg.enabled else 'off (copy)'} "
+        f"(max_w={comp_cfg.max_width}, fps={comp_cfg.fps}, q={comp_cfg.hevc_quality}, "
+        f"audio={comp_cfg.audio_bitrate})"
+    )
+    print(
+        f"Disk retention cap: {f'{max_gb:.2f} GB/dir' if max_gb > 0 else 'disabled'}"
+    )
     print(f"Log file: {LOG_FILE}")
     return 0
+
+
+def cmd_compact(args: argparse.Namespace) -> int:
+    target_dirs = (
+        [Path(os.path.expanduser(d)) for d in args.dir]
+        if args.dir
+        else [Path(DEFAULT_COPILOT_OUT_DIR), Path(DEFAULT_OUT_DIR)]
+    )
+    try:
+        summary = compact_recordings(
+            target_dirs,
+            min_mb=args.min_mb,
+            dry_run=args.dry_run,
+        )
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    if args.dry_run:
+        gb_candidates = summary.bytes_before / (1024 ** 3)
+        print(
+            f"Dry-run summary: candidates={summary.dry_run_candidates} ({gb_candidates:.2f} GB), "
+            f"skipped_hevc={summary.skipped_hevc}, skipped_small={summary.skipped_small}, "
+            f"skipped_recent={summary.skipped_recent}, failed={summary.failed}"
+        )
+    else:
+        gb_before = summary.bytes_before / (1024 ** 3)
+        gb_after = summary.bytes_after / (1024 ** 3)
+        gb_saved = summary.bytes_saved / (1024 ** 3)
+        pct = (
+            (summary.bytes_saved / summary.bytes_before * 100.0)
+            if summary.bytes_before > 0
+            else 0.0
+        )
+        print(
+            f"Compact summary: compacted={summary.compacted}, "
+            f"skipped_hevc={summary.skipped_hevc}, skipped_small={summary.skipped_small}, "
+            f"skipped_recent={summary.skipped_recent}, "
+            f"skipped_not_smaller={summary.skipped_not_smaller}, failed={summary.failed}"
+        )
+        print(
+            f"Total size: {gb_before:.2f} GB -> {gb_after:.2f} GB "
+            f"(saved {gb_saved:.2f} GB, -{pct:.1f}%)"
+        )
+    return 1 if summary.failed > 0 else 0
 
 
 def cmd_stop(_args: argparse.Namespace) -> int:
@@ -1720,12 +2440,34 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("stop", help="Stop background watcher daemon")
     sub.add_parser("status", help="Show daemon status")
+
+    sp_compact = sub.add_parser(
+        "compact",
+        help="Re-encode existing non-HEVC recording.mov files with Apple Silicon hardware HEVC",
+    )
+    sp_compact.add_argument(
+        "--dir",
+        action="append",
+        default=None,
+        help="Directory to scan (repeatable; defaults to Copilot and ChatGPT log roots)",
+    )
+    sp_compact.add_argument(
+        "--min-mb",
+        type=float,
+        default=3.0,
+        help="Minimum recording.mov size in MB to consider (default: 3.0)",
+    )
+    sp_compact.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview matching recordings without modifying any files",
+    )
     return p
 
 
-def main() -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.subcmd == "watch":
         return run_watcher(args)
     if args.subcmd == "start":
@@ -1734,6 +2476,8 @@ def main() -> int:
         return cmd_stop(args)
     if args.subcmd == "status":
         return cmd_status(args)
+    if args.subcmd == "compact":
+        return cmd_compact(args)
     parser.print_help()
     return 0
 
