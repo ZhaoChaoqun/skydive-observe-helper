@@ -1,6 +1,7 @@
-# Compiled macOS probe binaries (built via `make build-probes`)
+# Compiled macOS probe & native capture binaries (built via `make build-probes` / `make build-capture`)
 skydive-trace/probe/sdprobe
 skydive-trace/probe/sdoverlay
+macos/skydive-capture/skydive-capture
 
 # Recorded sessions, captures, and runtime artifacts
 skydive-trace/runs/

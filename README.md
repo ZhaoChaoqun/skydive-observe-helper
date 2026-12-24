@@ -10,6 +10,9 @@ Everything runs locally and read-only — it never injects into or modifies eith
 skydive-observe-helper/
 ├── bin/
 │   └── skydive-auto-record         # macOS background auto-recorder daemon for Copilot Skydive & ChatGPT Skydive
+├── macos/
+│   └── skydive-capture/
+│       └── main.swift              # Native macOS 15 ScreenCaptureKit + AVCaptureAudioDataOutput single-process HEVC+AAC recorder
 ├── windows/
 │   ├── SkydiveObserveWindows.slnx  # Native Windows (.NET 10) solution (zero Python/ffmpeg dependency)
 │   ├── SkydiveAutoRecord/          # Native H.264/AAC MP4 auto-recorder daemon & frame extractor
@@ -37,13 +40,13 @@ skydive-observe-helper/
 
 ## Quick Start
 
-### 1. Build Native Probes & Install CLI Symlink
+### 1. Build Native Probes, macOS Recorder & Install CLI Symlinks
 
 ```bash
 make install
 ```
 
-This compiles `skydive-trace/probe/sdprobe` and `sdoverlay` with `swiftc -O` and symlinks `bin/skydive-auto-record` to `~/.local/bin/skydive-auto-record`.
+This compiles `skydive-trace/probe/sdprobe`, `sdoverlay`, and the native macOS single-process recorder `macos/skydive-capture/skydive-capture` with `swiftc -O`, and symlinks `bin/skydive-auto-record` and `macos/skydive-capture/skydive-capture` to `~/.local/bin/`.
 
 ### 2. Run the Auto-Recording Helper Daemon
 
@@ -57,11 +60,13 @@ skydive-auto-record compact              # Compress existing non-HEVC recording.
 
 - **Copilot Skydive** archives land in `~/Desktop/copilot-skydive-logs/copilot-auto-<sid>-<YYYYMMDD-HHMMSS>/` (`recording.mov`, sliced `events.jsonl`, `frames/`, `summary.md`, `summary.meta.json`).
 - **ChatGPT Skydive** archives land in `~/Desktop/skydive-logs/auto-s<N>-<YYYYMMDD-HHMMSS>/` (`recording.mov`, `sd.sh media` logs, `sd.sh all` network/HTTP/DB/probe/overlay/pcap session).
-- **Hardware HEVC Compression & Rolling Retention**: On macOS stop, recordings (both with mic and video-only) are compressed in a single `ffmpeg` pass with `hevc_videotoolbox` (`max_width=1440`, `12 fps`, `-q:v 45`, `-tag:v hvc1`, `64k` AAC, `+faststart`), automatically falling back to `-c:v copy` / original `recording.mov` if hardware encoding fails. Completed bundles older than 60s are automatically pruned oldest-first when an output directory exceeds `3.0 GB`.
+- **Native Single-Process ScreenCaptureKit Recording & Hardware HEVC**: On macOS 15+, `skydive-auto-record` uses the compiled Swift `macos/skydive-capture` helper (auto-built if missing) by default — capturing screen (`SCStream` `.screen`, direct hardware `hvc1` HEVC, `max_width=1440`, `12 fps`, cursor & click highlights), system audio (`SCStream` `.audio`), and live default microphone (`AVCaptureAudioDataOutput` with dynamic CoreAudio default-input route hot-swap) on a single unified `CMClockGetHostTimeClock()` PTS timeline, mixed in real time into one 48kHz AAC track with ~0ms A/V drift and ~80ms stop finalization. If the native helper is unavailable or fails to start (or `SKYDIVE_NATIVE_CAPTURE=0`), it automatically falls back to hardened `screencapture` + `ffmpeg` (wallclock-timestamped `aresample`, simultaneous `SIGINT`, authoritative system-audio duration calibration with drift fuse, and single-pass `hevc_videotoolbox` mux with `-c:v copy` fallback). Completed bundles older than 60s are automatically pruned oldest-first when an output directory exceeds `3.0 GB`.
 
 | Environment Variable | Default | Description |
 | --- | --- | --- |
-| `SKYDIVE_RECORD_COMPRESS` | `1` | Set to `0` to disable HEVC compression and keep lossless `-c:v copy`. |
+| `SKYDIVE_NATIVE_CAPTURE` | `1` | Set to `0` to disable the native Swift `skydive-capture` helper and force the `screencapture` + `ffmpeg` fallback. |
+| `SKYDIVE_CAPTURE_BIN` | _(auto)_ | Optional explicit path to a compiled `skydive-capture` binary. |
+| `SKYDIVE_RECORD_COMPRESS` | `1` | Set to `0` to disable HEVC compression and keep full-resolution H.264 / lossless `-c:v copy`. |
 | `SKYDIVE_RECORD_MAX_WIDTH` | `1440` | Max video width via `scale='min(<W>,iw)':-2` (never upscales; keeps even dimensions). |
 | `SKYDIVE_RECORD_FPS` | `12` | Output frame rate for compressed recordings. |
 | `SKYDIVE_RECORD_HEVC_QUALITY` | `45` | VideoToolbox HEVC quality (`-q:v`, `1`–`100`). |

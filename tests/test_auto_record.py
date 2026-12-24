@@ -1,7 +1,9 @@
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
+import signal
 import subprocess
 import tempfile
 import time
@@ -231,6 +233,8 @@ class RecorderCompressionFallbackTests(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0, b"", b"")
 
             with mock.patch.object(mod, "probe_has_audio_stream", return_value=True), \
+                 mock.patch.object(mod, "probe_media_durations", return_value={"format": 5.0, "video": 5.0, "audio": 5.0}), \
+                 mock.patch.object(mod, "probe_media_duration", return_value=5.0), \
                  mock.patch.object(mod.subprocess, "run", side_effect=fake_run):
                 _rc, _err, mux_ok = rec.stop()
 
@@ -276,6 +280,8 @@ class RecorderCompressionFallbackTests(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0, b"", b"")
 
             with mock.patch.object(mod, "probe_has_audio_stream", return_value=True), \
+                 mock.patch.object(mod, "probe_media_durations", return_value={"format": 5.0, "video": 5.0, "audio": 5.0}), \
+                 mock.patch.object(mod, "probe_media_duration", return_value=5.0), \
                  mock.patch.object(mod.subprocess, "run", side_effect=fake_run):
                 _rc, _err, mux_ok = rec.stop()
 
@@ -320,6 +326,8 @@ class RecorderCompressionFallbackTests(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0, b"", b"")
 
             with mock.patch.object(mod, "probe_has_audio_stream", return_value=False), \
+                 mock.patch.object(mod, "probe_media_durations", return_value={"format": 5.0, "video": 5.0, "audio": None}), \
+                 mock.patch.object(mod, "probe_media_duration", return_value=5.0), \
                  mock.patch.object(mod.subprocess, "run", side_effect=fake_run):
                 _rc, _err, mux_ok = rec.stop()
 
@@ -714,6 +722,524 @@ class CompactCommandTests(unittest.TestCase):
             summary2 = mod.compact_recordings([Path(td)], min_mb=0.0)
             self.assertEqual(summary2.compacted, 0)
             self.assertEqual(summary2.skipped_hevc, 1)
+
+
+class AVSyncAndNativeCaptureTests(unittest.TestCase):
+    def test_build_ffmpeg_mic_cmd_includes_wallclock_and_aresample(self):
+        mod = load_auto_record_module()
+        cmd = mod.build_ffmpeg_mic_cmd("/opt/homebrew/bin/ffmpeg", Path("/tmp/.mic.wav"))
+        self.assertIn("-thread_queue_size", cmd)
+        self.assertIn("4096", cmd)
+        self.assertIn("-use_wallclock_as_timestamps", cmd)
+        self.assertIn("1", cmd)
+        self.assertIn("-af", cmd)
+        af_val = cmd[cmd.index("-af") + 1]
+        self.assertIn("aresample=async=1000", af_val)
+        self.assertIn("first_pts=0", af_val)
+
+    def test_build_audio_mux_cmd_positive_negative_and_deadband_offsets(self):
+        mod = load_auto_record_module()
+        vid = Path("/tmp/recording.mov")
+        mic = Path("/tmp/.mic.wav")
+        out = Path("/tmp/.recording.muxed.mov")
+        cfg = mod.load_compression_config({})
+
+        # 1. Positive mic_lead_seconds (> 0.05): -ss placed strictly before -i mic.wav.
+        for has_sys in (True, False):
+            cmd = mod.build_audio_mux_cmd(
+                "/opt/homebrew/bin/ffmpeg",
+                vid,
+                mic,
+                out,
+                has_system_audio=has_sys,
+                config=cfg,
+                mic_lead_seconds=1.234,
+                ref_duration=5.0,
+            )
+            ss_idx = cmd.index("-ss")
+            self.assertEqual(cmd[ss_idx + 1], "1.234")
+            self.assertEqual(cmd[ss_idx + 2], "-i")
+            self.assertEqual(cmd[ss_idx + 3], str(mic))
+            self.assertNotIn("adelay=", " ".join(cmd))
+            self.assertIn("-fps_mode", cmd)
+            self.assertEqual(cmd[cmd.index("-fps_mode") + 1], "cfr")
+            if has_sys:
+                fc = cmd[cmd.index("-filter_complex") + 1]
+                self.assertIn("asetpts=PTS-STARTPTS", fc)
+            else:
+                # ref_duration present -> uses apad + atrim=end=... without -shortest.
+                af = cmd[cmd.index("-af") + 1]
+                self.assertIn("apad", af)
+                self.assertIn("atrim=end=5.000", af)
+                self.assertIn("asetpts=PTS-STARTPTS", af)
+                self.assertNotIn("-shortest", cmd)
+
+        # 2. Negative mic_lead_seconds (< -0.05): adelay applied, no -ss.
+        cmd_neg_sys = mod.build_audio_mux_cmd(
+            "/opt/homebrew/bin/ffmpeg",
+            vid,
+            mic,
+            out,
+            has_system_audio=True,
+            config=cfg,
+            mic_lead_seconds=-0.375,
+        )
+        self.assertNotIn("-ss", cmd_neg_sys)
+        fc_neg = cmd_neg_sys[cmd_neg_sys.index("-filter_complex") + 1]
+        self.assertIn("[1:a:0]adelay=375:all=1,asetpts=PTS-STARTPTS[mic]", fc_neg)
+
+        cmd_neg_mic = mod.build_audio_mux_cmd(
+            "/opt/homebrew/bin/ffmpeg",
+            vid,
+            mic,
+            out,
+            has_system_audio=False,
+            config=cfg,
+            mic_lead_seconds=-0.420,
+            ref_duration=8.0,
+        )
+        self.assertNotIn("-ss", cmd_neg_mic)
+        self.assertNotIn("-shortest", cmd_neg_mic)
+        af_neg = cmd_neg_mic[cmd_neg_mic.index("-af") + 1]
+        self.assertIn("adelay=420:all=1", af_neg)
+        self.assertIn("apad,atrim=end=8.000,asetpts=PTS-STARTPTS", af_neg)
+
+        # 3. Near-zero offset (abs <= 0.05): no -ss and no adelay filter.
+        for small in (0.0, 0.05, -0.05, 0.02, -0.049):
+            cmd_sys = mod.build_audio_mux_cmd(
+                "/opt/homebrew/bin/ffmpeg",
+                vid,
+                mic,
+                out,
+                has_system_audio=True,
+                config=cfg,
+                mic_lead_seconds=small,
+            )
+            self.assertNotIn("-ss", cmd_sys)
+            fc = cmd_sys[cmd_sys.index("-filter_complex") + 1]
+            self.assertNotIn("adelay", fc)
+            self.assertNotIn("asetpts", fc)
+
+            cmd_nosys = mod.build_audio_mux_cmd(
+                "/opt/homebrew/bin/ffmpeg",
+                vid,
+                mic,
+                out,
+                has_system_audio=False,
+                config=cfg,
+                mic_lead_seconds=small,
+            )
+            self.assertNotIn("-ss", cmd_nosys)
+            af = cmd_nosys[cmd_nosys.index("-af") + 1]
+            self.assertNotIn("adelay", af)
+            # Without ref_duration, apad keeps video from ever being truncated by -shortest.
+            self.assertIn("apad", af)
+            self.assertIn("-shortest", cmd_nosys)
+
+    def test_compute_mic_lead_seconds_bounds_drift_fuse_and_fallbacks(self):
+        mod = load_auto_record_module()
+        # Missing / invalid / non-positive durations fall back safely to 0.0.
+        self.assertEqual(mod.compute_mic_lead_seconds(None, 5.0), (0.0, "ffprobe_unavailable"))
+        self.assertEqual(mod.compute_mic_lead_seconds(5.0, None), (0.0, "ffprobe_unavailable"))
+        self.assertEqual(mod.compute_mic_lead_seconds(float("nan"), 5.0), (0.0, "invalid_duration"))
+        self.assertEqual(mod.compute_mic_lead_seconds(5.0, float("inf")), (0.0, "invalid_duration"))
+        self.assertEqual(mod.compute_mic_lead_seconds(0.0, 5.0), (0.0, "non_positive_duration"))
+        self.assertEqual(mod.compute_mic_lead_seconds(5.0, -1.0), (0.0, "non_positive_duration"))
+
+        # Deadband (abs <= 0.05) -> 0.0.
+        self.assertEqual(mod.compute_mic_lead_seconds(10.0, 10.04), (0.0, "deadband"))
+        self.assertEqual(mod.compute_mic_lead_seconds(10.0, 9.95), (0.0, "deadband"))
+
+        # Valid positive trim and negative delay.
+        lead_pos, reason_pos = mod.compute_mic_lead_seconds(5.0, 6.2)
+        self.assertAlmostEqual(lead_pos, 1.2, places=6)
+        self.assertEqual(reason_pos, "trim")
+
+        lead_neg, reason_neg = mod.compute_mic_lead_seconds(5.0, 4.75)
+        self.assertAlmostEqual(lead_neg, -0.25, places=6)
+        self.assertEqual(reason_neg, "delay")
+
+        # Drift fuse: huge offset (> 3.0s, e.g. 200s clip with 10.6% progressive drift) -> 0.0.
+        self.assertEqual(mod.compute_mic_lead_seconds(200.0, 178.8), (0.0, "abnormal_drift"))
+        self.assertEqual(mod.compute_mic_lead_seconds(5.0, 12.0), (0.0, "abnormal_drift"))
+
+        # Drift fuse: long clip (>= 120s) exceeding 1.5% ratio error -> 0.0.
+        self.assertEqual(mod.compute_mic_lead_seconds(150.0, 147.2), (0.0, "abnormal_drift"))
+
+        # Insufficient remaining mic after trim (< 0.25s) -> safe fallback.
+        self.assertEqual(mod.compute_mic_lead_seconds(0.15, 0.8), (0.0, "insufficient_remaining_mic"))
+
+    def test_simultaneous_sigint_authoritative_sys_audio_and_abnormal_drift_preserves_mic(self):
+        mod = load_auto_record_module()
+        with tempfile.TemporaryDirectory() as td:
+            bundle = Path(td)
+            video = bundle / "recording.mov"
+            mic = bundle / ".mic.wav"
+            video.write_bytes(b"RAW-VIDEO" * 1000)
+            mic.write_bytes(b"WAV-DATA" * 300)
+
+            events = []
+
+            class FakeProc:
+                def __init__(self, name: str, already_exited: bool = False):
+                    self.name = name
+                    self.returncode = 0 if already_exited else None
+                    self.stderr = io.BytesIO(b"")
+
+                def poll(self):
+                    return self.returncode
+
+                def send_signal(self, sig):
+                    events.append((self.name, "signal", sig))
+
+                def communicate(self, timeout=None):
+                    events.append((self.name, "communicate"))
+                    self.returncode = 0
+                    return (b"", b"")
+
+            rec = mod.MacAudioVideoRecorder(
+                bundle_dir=bundle,
+                video_path=video,
+                display=1,
+                with_mic=True,
+                show_clicks=True,
+                compression_config=mod.CompressionConfig(enabled=True),
+                allow_native_capture=False,
+            )
+            rec.ffmpeg_bin = "/opt/homebrew/bin/ffmpeg"
+            rec.ffprobe_bin = "/opt/homebrew/bin/ffprobe"
+            rec.use_external_mic = True
+            rec.rec_proc = FakeProc("rec")  # type: ignore[assignment]
+            rec.mic_proc = FakeProc("mic")  # type: ignore[assignment]
+
+            captured_cmds = []
+
+            def fake_run(cmd, **kwargs):
+                captured_cmds.append(cmd)
+                Path(cmd[-1]).write_bytes(b"MUXED-HEVC")
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+            # VFR video_dur=4.0s (static tail), authoritative sys_a_dur=5.0s, mic_dur=5.6s
+            # -> must compute lead = 5.6 - 5.0 = +0.6s (NOT 5.6 - 4.0 = +1.6s!).
+            with mock.patch.object(mod, "probe_has_audio_stream", return_value=True), \
+                 mock.patch.object(
+                     mod,
+                     "probe_media_durations",
+                     return_value={"format": 4.0, "video": 4.0, "audio": 5.0},
+                 ), \
+                 mock.patch.object(mod, "probe_media_duration", return_value=5.6), \
+                 mock.patch.object(mod.subprocess, "run", side_effect=fake_run):
+                _rc, _err, mux_ok = rec.stop()
+
+            self.assertTrue(mux_ok)
+            # BOTH SIGINTs must be dispatched BEFORE EITHER communicate() runs.
+            self.assertEqual(
+                events[:2],
+                [("rec", "signal", signal.SIGINT), ("mic", "signal", signal.SIGINT)],
+            )
+            self.assertTrue(all(ev[1] == "communicate" for ev in events[2:]))
+            self.assertEqual(rec.mic_lead_ms, 600)
+            self.assertEqual(len(captured_cmds), 1)
+            ss_idx = captured_cmds[0].index("-ss")
+            self.assertEqual(captured_cmds[0][ss_idx + 1], "0.600")
+            self.assertFalse(mic.exists())
+
+            # Abnormal drift (> 3.0s): skips static shift AND preserves .mic.wav for diagnosis.
+            video.write_bytes(b"RAW-VIDEO" * 1000)
+            mic.write_bytes(b"WAV-DATA" * 300)
+            rec2 = mod.MacAudioVideoRecorder(
+                bundle_dir=bundle,
+                video_path=video,
+                display=1,
+                with_mic=True,
+                show_clicks=True,
+                compression_config=mod.CompressionConfig(enabled=True),
+                allow_native_capture=False,
+            )
+            rec2.ffmpeg_bin = "/opt/homebrew/bin/ffmpeg"
+            rec2.ffprobe_bin = "/opt/homebrew/bin/ffprobe"
+            rec2.use_external_mic = True
+            rec2.rec_proc = FakeProc("rec")  # type: ignore[assignment]
+            rec2.mic_proc = FakeProc("mic")  # type: ignore[assignment]
+            captured_cmds.clear()
+
+            with mock.patch.object(mod, "probe_has_audio_stream", return_value=True), \
+                 mock.patch.object(
+                     mod,
+                     "probe_media_durations",
+                     return_value={"format": 200.0, "video": 200.0, "audio": 200.0},
+                 ), \
+                 mock.patch.object(mod, "probe_media_duration", return_value=179.0), \
+                 mock.patch.object(mod.subprocess, "run", side_effect=fake_run):
+                _rc, _err, mux_ok2 = rec2.stop()
+
+            self.assertTrue(mux_ok2)
+            self.assertEqual(rec2.mic_lead_ms, 0)
+            self.assertNotIn("-ss", captured_cmds[0])
+            self.assertNotIn("adelay=", " ".join(captured_cmds[0]))
+            self.assertTrue(mic.exists())  # Preserved on abnormal drift!
+
+            # Process exited early before stop(): skips duration-based offset safely.
+            rec3 = mod.MacAudioVideoRecorder(
+                bundle_dir=bundle,
+                video_path=video,
+                display=1,
+                with_mic=True,
+                show_clicks=True,
+                compression_config=mod.CompressionConfig(enabled=True),
+                allow_native_capture=False,
+            )
+            rec3.ffmpeg_bin = "/opt/homebrew/bin/ffmpeg"
+            rec3.ffprobe_bin = "/opt/homebrew/bin/ffprobe"
+            rec3.use_external_mic = True
+            rec3.rec_proc = FakeProc("rec", already_exited=True)  # type: ignore[assignment]
+            rec3.mic_proc = FakeProc("mic")  # type: ignore[assignment]
+            captured_cmds.clear()
+
+            with mock.patch.object(mod, "probe_has_audio_stream", return_value=True), \
+                 mock.patch.object(
+                     mod,
+                     "probe_media_durations",
+                     return_value={"format": 10.0, "video": 10.0, "audio": 10.0},
+                 ), \
+                 mock.patch.object(mod, "probe_media_duration", return_value=11.5), \
+                 mock.patch.object(mod.subprocess, "run", side_effect=fake_run):
+                _rc, _err, mux_ok3 = rec3.stop()
+
+            self.assertTrue(mux_ok3)
+            self.assertEqual(rec3.mic_lead_ms, 0)
+            self.assertNotIn("-ss", captured_cmds[0])
+
+    def test_native_capture_cmd_resolution_and_start_stop_fallback(self):
+        mod = load_auto_record_module()
+        vid = Path("/tmp/recording.mov")
+        cfg_on = mod.load_compression_config({})
+        cmd_hevc = mod.build_native_capture_cmd(
+            "/usr/local/bin/skydive-capture",
+            2,
+            vid,
+            show_clicks=True,
+            with_mic=True,
+            config=cfg_on,
+        )
+        self.assertIn("--codec", cmd_hevc)
+        self.assertEqual(cmd_hevc[cmd_hevc.index("--codec") + 1], "hevc")
+        self.assertEqual(cmd_hevc[cmd_hevc.index("--max-width") + 1], "1440")
+        self.assertEqual(cmd_hevc[cmd_hevc.index("--fps") + 1], "12")
+        self.assertEqual(cmd_hevc[cmd_hevc.index("--hevc-quality") + 1], "45")
+        self.assertIn("--with-mic", cmd_hevc)
+        self.assertIn("--with-system-audio", cmd_hevc)
+        self.assertIn("--show-clicks", cmd_hevc)
+
+        cfg_off = mod.load_compression_config({"SKYDIVE_RECORD_COMPRESS": "0"})
+        cmd_h264 = mod.build_native_capture_cmd(
+            "/usr/local/bin/skydive-capture",
+            1,
+            vid,
+            show_clicks=False,
+            with_mic=False,
+            config=cfg_off,
+        )
+        self.assertEqual(cmd_h264[cmd_h264.index("--codec") + 1], "h264")
+        self.assertEqual(cmd_h264[cmd_h264.index("--max-width") + 1], "0")
+        self.assertIn("--no-mic", cmd_h264)
+        self.assertIn("--no-system-audio", cmd_h264)
+        self.assertIn("--no-show-clicks", cmd_h264)
+
+        # Env opt-out disables native binary cleanly.
+        self.assertIsNone(
+            mod.resolve_native_capture_bin({"SKYDIVE_NATIVE_CAPTURE": "0"}, auto_build=False)
+        )
+
+        # 1. Native startup success skips post-stop ffmpeg mux completely.
+        with tempfile.TemporaryDirectory() as td:
+            bundle = Path(td)
+            video = bundle / "recording.mov"
+            started_payload = json.dumps(
+                {
+                    "event": "started",
+                    "width": 1440,
+                    "height": 810,
+                    "fps": 12,
+                    "codec": "hevc",
+                    "mic_active": True,
+                    "mic_device": "Built-in Mic",
+                }
+            ).encode() + b"\n"
+            stopped_payload = json.dumps(
+                {
+                    "event": "stopped",
+                    "duration_sec": 5.0,
+                    "audio_duration_sec": 5.0,
+                    "video_frames": 60,
+                    "mic_rms_db": -35.0,
+                    "route_switches": 0,
+                }
+            ).encode() + b"\n"
+
+            class FakeNativeProc:
+                def __init__(self):
+                    self.pid = 4242
+                    self.returncode = None
+                    self.stdout = io.BytesIO(started_payload)
+                    self.stderr = io.BytesIO(b"")
+
+                def poll(self):
+                    return self.returncode
+
+                def send_signal(self, _sig):
+                    pass
+
+                def communicate(self, timeout=None):
+                    video.write_bytes(b"NATIVE-HEVC-MOV")
+                    self.returncode = 0
+                    return (b"", stopped_payload)
+
+            rec = mod.MacAudioVideoRecorder(
+                bundle_dir=bundle,
+                video_path=video,
+                display=1,
+                with_mic=True,
+                show_clicks=True,
+                native_capture_bin="/tmp/fake-skydive-capture",
+            )
+            with mock.patch.object(mod.subprocess, "Popen", return_value=FakeNativeProc()) as popen_mock, \
+                 mock.patch.object(mod.subprocess, "run") as run_mock:
+                rec.start()
+                self.assertTrue(rec.native_active)
+                self.assertEqual(rec.audio_mode, "native_scstream+avcapture_mic")
+                rc, _err, mux_ok = rec.stop()
+
+            self.assertEqual(rc, 0)
+            self.assertTrue(mux_ok)
+            self.assertTrue(rec.video_compressed)
+            self.assertEqual(rec.mic_lead_ms, 0)
+            popen_mock.assert_called_once()
+            run_mock.assert_not_called()
+
+        # 2. Native startup failure automatically falls back to ffmpeg mic + screencapture.
+        with tempfile.TemporaryDirectory() as td:
+            bundle = Path(td)
+            video = bundle / "recording.mov"
+            spawned = []
+
+            class FakeFailNative:
+                pid = 1001
+                returncode = 1
+                stdout = io.BytesIO(b"")
+                stderr = io.BytesIO(b"SCStream denied")
+
+                def poll(self):
+                    return 1
+
+                def send_signal(self, _sig):
+                    pass
+
+                def communicate(self, timeout=None):
+                    return (b"", b"SCStream denied")
+
+            class FakeFallbackProc:
+                def __init__(self, pid):
+                    self.pid = pid
+                    self.returncode = None
+                    self.stderr = io.BytesIO(b"")
+
+                def poll(self):
+                    return None
+
+            def fake_popen(cmd, **kwargs):
+                spawned.append(cmd)
+                if "fake-skydive-capture" in cmd[0]:
+                    return FakeFailNative()
+                return FakeFallbackProc(2000 + len(spawned))
+
+            rec_fb = mod.MacAudioVideoRecorder(
+                bundle_dir=bundle,
+                video_path=video,
+                display=1,
+                with_mic=True,
+                show_clicks=True,
+                native_capture_bin="/tmp/fake-skydive-capture",
+            )
+            rec_fb.ffmpeg_bin = "/opt/homebrew/bin/ffmpeg"
+            rec_fb.use_external_mic = True
+            with mock.patch.object(mod.subprocess, "Popen", side_effect=fake_popen):
+                rec_fb.start()
+
+            self.assertFalse(rec_fb.native_active)
+            self.assertEqual(rec_fb.audio_mode, "ffmpeg_mic+system_audio")
+            self.assertEqual(len(spawned), 3)
+            self.assertIn("fake-skydive-capture", spawned[0][0])
+            self.assertEqual(spawned[1][0], "/opt/homebrew/bin/ffmpeg")
+            self.assertEqual(spawned[2][0], "/usr/sbin/screencapture")
+
+    def test_real_ffmpeg_mux_preserves_video_duration_when_mic_short_and_aligns_offsets(self):
+        mod = load_auto_record_module()
+        ffmpeg_bin = mod.find_media_tool("ffmpeg")
+        ffprobe_bin = mod.find_media_tool("ffprobe")
+        if not ffmpeg_bin or not ffprobe_bin:
+            self.skipTest("ffmpeg/ffprobe not installed")
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            vid = d / "vid.mov"
+            mic_short = d / "mic_short.wav"
+            out_short = d / "out_short.mov"
+            subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-y",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=duration=3.0:size=640x360:rate=30",
+                    "-c:v",
+                    "libx264",
+                    "-pix_fmt",
+                    "yuv420p",
+                    str(vid),
+                ],
+                check=True,
+            )
+            subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-y",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:duration=1.2:sample_rate=48000",
+                    "-ac",
+                    "1",
+                    "-c:a",
+                    "pcm_s16le",
+                    str(mic_short),
+                ],
+                check=True,
+            )
+            cmd = mod.build_audio_mux_cmd(
+                ffmpeg_bin,
+                vid,
+                mic_short,
+                out_short,
+                has_system_audio=False,
+                compress=True,
+                config=mod.CompressionConfig(enabled=True, max_width=640, fps=12),
+                mic_lead_seconds=0.0,
+                ref_duration=3.0,
+            )
+            subprocess.run(cmd, check=True)
+            durs = mod.probe_media_durations(out_short, ffprobe_bin)
+            self.assertIsNotNone(durs["video"])
+            self.assertIsNotNone(durs["audio"])
+            assert durs["video"] is not None and durs["audio"] is not None
+            # Video MUST NOT be truncated to 1.2s when mic is shorter!
+            self.assertGreaterEqual(durs["video"], 2.9)
+            self.assertAlmostEqual(durs["audio"], durs["video"], delta=0.1)
 
 
 if __name__ == "__main__":
