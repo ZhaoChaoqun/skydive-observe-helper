@@ -1,4 +1,5 @@
 # Compiled macOS probe binaries (built via `make build-probes`)
+.build/
 skydive-trace/probe/sdprobe
 skydive-trace/probe/sdoverlay
 

@@ -1,4 +1,4 @@
-.PHONY: build-probes install install-wireshark-profile test status clean
+.PHONY: build-probes build-capture install install-wireshark-profile test test-capture smoke-capture status clean
 
 REPO_DIR := $(CURDIR)
 LOCAL_BIN := $(HOME)/.local/bin
@@ -8,7 +8,27 @@ build-probes:
 	swiftc -O skydive-trace/probe/sdprobe.swift -o skydive-trace/probe/sdprobe
 	swiftc -O skydive-trace/probe/sdoverlay.swift -o skydive-trace/probe/sdoverlay
 
-install: build-probes
+CAPTURE := macos/skydive-capture
+CAPTURE_FLAGS := -target $(shell uname -m)-apple-macosx15.0 -parse-as-library -warnings-as-errors
+ifeq ($(shell uname -s),Darwin)
+NATIVE_CAPTURE := $(shell test "$$(sw_vers -productVersion | cut -d. -f1)" -ge 15 && echo yes)
+endif
+
+build-capture: .build/skydive-capture
+
+.build/skydive-capture: $(wildcard $(CAPTURE)/*.swift) $(CAPTURE)/Info.plist Makefile
+	mkdir -p .build
+	swiftc $(CAPTURE_FLAGS) -O $(CAPTURE)/*.swift -o $@ \
+		-Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker $(CAPTURE)/Info.plist
+
+test-capture: build-capture
+	swiftc $(CAPTURE_FLAGS) $(CAPTURE)/AudioTimeline.swift tests/AudioTimelineTests.swift -o .build/audio-tests
+	.build/audio-tests
+
+smoke-capture: build-capture
+	python3 -B tests/smoke_capture.py
+
+install: build-probes $(if $(NATIVE_CAPTURE),build-capture)
 	mkdir -p "$(LOCAL_BIN)"
 	ln -sf "$(REPO_DIR)/bin/skydive-auto-record" "$(LOCAL_BIN)/skydive-auto-record"
 	@echo "Installed symlink: $(LOCAL_BIN)/skydive-auto-record -> $(REPO_DIR)/bin/skydive-auto-record"
@@ -18,13 +38,14 @@ install-wireshark-profile:
 	cp wireshark-profile/dfilter_buttons wireshark-profile/heuristic_protos "$(WIRESHARK_PROFILE_DIR)/"
 	@echo "Installed Wireshark profile -> $(WIRESHARK_PROFILE_DIR)"
 
-test:
+test: $(if $(NATIVE_CAPTURE),test-capture)
 	python3 -m py_compile bin/skydive-auto-record skydive-observe/*.py skydive-trace/skydive_trace.py tests/make_synthetic_pcap.py tests/test_auto_record.py
-	python3 -m unittest tests/test_auto_record.py
+	python3 -m unittest discover -s tests -p 'test_*.py'
 	bash -n skydive-observe/sd.sh
-	python3 tests/make_synthetic_pcap.py /tmp/skydive-observe-helper-test.pcap
-	python3 skydive-observe/pcap_explain.py /tmp/skydive-observe-helper-test.pcap --local 10.18.200.22 >/dev/null
-	rm -f /tmp/skydive-observe-helper-test.pcap
+	mkdir -p .build
+	python3 tests/make_synthetic_pcap.py .build/skydive-observe-helper-test.pcap
+	python3 skydive-observe/pcap_explain.py .build/skydive-observe-helper-test.pcap --local 10.18.200.22 >/dev/null
+	rm -f .build/skydive-observe-helper-test.pcap
 	./skydive-observe/sd.sh help >/dev/null
 	@echo "All syntax & synthetic pcap tests passed."
 
@@ -32,5 +53,6 @@ status:
 	./bin/skydive-auto-record status
 
 clean:
+	rm -f .build/skydive-capture .build/audio-tests
 	rm -f skydive-trace/probe/sdprobe skydive-trace/probe/sdoverlay
 	find . -type d -name __pycache__ -prune -exec rm -rf {} +

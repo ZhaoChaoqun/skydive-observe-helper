@@ -10,6 +10,7 @@ Everything runs locally and read-only — it never injects into or modifies eith
 skydive-observe-helper/
 ├── bin/
 │   └── skydive-auto-record         # macOS background auto-recorder daemon for Copilot Skydive & ChatGPT Skydive
+├── macos/skydive-capture/          # macOS 15+ single-process ScreenCaptureKit / AVAssetWriter recorder
 ├── windows/
 │   ├── SkydiveObserveWindows.slnx  # Native Windows (.NET 10) solution (zero Python/ffmpeg dependency)
 │   ├── SkydiveAutoRecord/          # Native H.264/AAC MP4 auto-recorder daemon & frame extractor
@@ -43,7 +44,7 @@ skydive-observe-helper/
 make install
 ```
 
-This compiles `skydive-trace/probe/sdprobe` and `sdoverlay` with `swiftc -O` and symlinks `bin/skydive-auto-record` to `~/.local/bin/skydive-auto-record`.
+This compiles the probes, builds `.build/skydive-capture` on macOS 15+ and symlinks `bin/skydive-auto-record` to `~/.local/bin/skydive-auto-record`. To build just the recorder with a macOS 15+ SDK, run `make build-capture`. Grant screen/system audio recording and microphone permissions to the launching application. `--no-mic` disables both audio sources.
 
 ### 2. Run the Auto-Recording Helper Daemon
 
@@ -57,14 +58,18 @@ skydive-auto-record compact              # Compress existing non-HEVC recording.
 
 - **Copilot Skydive** archives land in `~/Desktop/copilot-skydive-logs/copilot-auto-<sid>-<YYYYMMDD-HHMMSS>/` (`recording.mov`, sliced `events.jsonl`, `frames/`, `summary.md`, `summary.meta.json`).
 - **ChatGPT Skydive** archives land in `~/Desktop/skydive-logs/auto-s<N>-<YYYYMMDD-HHMMSS>/` (`recording.mov`, `sd.sh media` logs, `sd.sh all` network/HTTP/DB/probe/overlay/pcap session).
-- **Hardware HEVC Compression & Rolling Retention**: On macOS stop, recordings (both with mic and video-only) are compressed in a single `ffmpeg` pass with `hevc_videotoolbox` (`max_width=1440`, `12 fps`, `-q:v 45`, `-tag:v hvc1`, `64k` AAC, `+faststart`), automatically falling back to `-c:v copy` / original `recording.mov` if hardware encoding fails. Completed bundles older than 60s are automatically pruned oldest-first when an output directory exceeds `3.0 GB`.
+- **Native recording (macOS 15+)**: one ScreenCaptureKit stream requests screen, system audio and the default microphone. VideoToolbox writes hardware HEVC (`hvc1`, up to 1440 px wide at 12 fps by default) straight to a fragmented MOV. Both audio sources are mixed into one 48 kHz mono AAC track using host timestamps relative to the first screen frame. Missing samples leave silence; the last image holds on static desktops. SIGINT and SIGTERM drain both tracks to a common endpoint without a second encode.
+- **Microphone recovery**: if ScreenCaptureKit accepts the microphone but delivers no packets, the same process uses AVFoundation for that input only and converts its timestamps to the host clock. It releases that input when stream packets return. Late device startup leaves an initial gap rather than shifting the voice. With unavailable mic permissions the recorder keeps system sound. See `recorder_backend`, `audio_mode`, packet counts and `recorder_stderr` in `summary.meta.json` for the actual path, first samples and peaks.
+- **Fallback**: if the native helper is unavailable or fails before `READY`, use `screencapture` with an external FFmpeg mic when available. Both receive SIGINT before either is reaped. Resampling accounts for timestamp gaps during capture. The mux compares mic duration to system audio (or video if unavailable), skips static mic correction above 1.5% drift, and pads/trims to the measured video duration. Hardware HEVC failure falls back to stream copy. After `READY`, an error is reported without replacing the native file.
+- **Retention**: completed bundles older than 60s are pruned oldest-first when an output directory exceeds `3.0 GB`.
 
 | Environment Variable | Default | Description |
 | --- | --- | --- |
-| `SKYDIVE_RECORD_COMPRESS` | `1` | Set to `0` to disable HEVC compression and keep lossless `-c:v copy`. |
-| `SKYDIVE_RECORD_MAX_WIDTH` | `1440` | Max video width via `scale='min(<W>,iw)':-2` (never upscales; keeps even dimensions). |
+| `SKYDIVE_RECORD_NATIVE` | `1` | Set to `0` to force the legacy recording path. |
+| `SKYDIVE_RECORD_COMPRESS` | `1` | Set to `0` to disable HEVC and use the legacy path with `-c:v copy`. |
+| `SKYDIVE_RECORD_MAX_WIDTH` | `1440` | Max video width (never upscales; keeps even dimensions). |
 | `SKYDIVE_RECORD_FPS` | `12` | Output frame rate for compressed recordings. |
-| `SKYDIVE_RECORD_HEVC_QUALITY` | `45` | VideoToolbox HEVC quality (`-q:v`, `1`–`100`). |
+| `SKYDIVE_RECORD_HEVC_QUALITY` | `45` | HEVC quality 1–100; scales the native bitrate budget or sets FFmpeg `-q:v`. |
 | `SKYDIVE_RECORD_AUDIO_BITRATE` | `64k` | AAC audio bitrate for compressed recordings. |
 | `SKYDIVE_RECORD_MAX_GB` | `3.0` | Rolling disk cap in GB per output directory (`0` disables automatic pruning). |
 
@@ -99,6 +104,8 @@ make install-wireshark-profile
 ```bash
 make test
 ```
+
+The default tests do not capture your screen. For an explicit end-to-end check, run `make smoke-capture` on macOS 15+ with FFmpeg and ffprobe. This records the main display and both audio sources for about six seconds, plays three quiet chimes, validates their spacing in decoded audio, checks stream timings and levels, and deletes the temporary recording. Speak during the test so it can check mic signal separately.
 
 ## Windows Support (`windows/SkydiveAutoRecord`)
 
