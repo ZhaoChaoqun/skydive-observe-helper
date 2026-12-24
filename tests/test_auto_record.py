@@ -79,6 +79,15 @@ class AutoRecordPromptExtractionTests(unittest.TestCase):
         self.assertNotIn("-g", sc_nomic)
         self.assertNotIn("-A", sc_nomic)
 
+        capture = mod.build_ffmpeg_mic_cmd("ffmpeg", mic)
+        for flag, value in (("-thread_queue_size", "4096"), ("-use_wallclock_as_timestamps", "1")):
+            self.assertLess(capture.index(flag), capture.index("-i"))
+            self.assertEqual(capture[capture.index(flag) + 1], value)
+        self.assertEqual(
+            capture[capture.index("-af") + 1],
+            "aresample=async=1000:min_hard_comp=0.100000:first_pts=0",
+        )
+
         # Default mux commands compress in a single pass via Apple Silicon HEVC VideoToolbox.
         default_cfg = mod.load_compression_config({})
         mux_both = mod.build_audio_mux_cmd(
@@ -201,6 +210,439 @@ class CompressionConfigAndCommandTests(unittest.TestCase):
         self.assertEqual(bad_cfg.hevc_quality, 45)
 
 
+class NativeBuildTests(unittest.TestCase):
+    def test_refresh_on_source_or_plist_change_publishes_only_successful_builds(self):
+        mod = load_auto_record_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / ".build" / "skydive-capture"
+            for name in ("Recorder.swift", "Movie.swift", "Info.plist"):
+                (root / name).write_text("fixture")
+
+            def build(cmd, **kwargs):
+                self.assertIn("-parse-as-library", cmd)
+                self.assertIn("-warnings-as-errors", cmd)
+                self.assertIn("__info_plist", cmd)
+                self.assertIn(str(root / "Info.plist"), cmd)
+                self.assertIn(str(root / "Movie.swift"), cmd)
+                self.assertIn(str(root / "Recorder.swift"), cmd)
+                target = Path(cmd[cmd.index("-o") + 1])
+                self.assertNotEqual(target, binary)
+                self.assertEqual(target.parent.parent, binary.parent)
+                target.write_bytes(b"helper")
+                target.chmod(0o755)
+                return subprocess.CompletedProcess(cmd, 0, stderr="")
+
+            with mock.patch.object(mod, "find_media_tool", return_value="/usr/bin/swiftc"), \
+                 mock.patch.object(subprocess, "run", side_effect=build) as run:
+                mod._refresh_native_capture(root, binary)
+                mod._refresh_native_capture(root, binary)
+                self.assertEqual(run.call_count, 1)
+                self.assertEqual(binary.read_bytes(), b"helper")
+                for i, name in enumerate(("Movie.swift", "Info.plist"), 2):
+                    os.utime(binary, (1, 1))
+                    for fixture in root.glob("*.*"):
+                        if fixture.is_file():
+                            os.utime(fixture, (0, 0))
+                    os.utime(root / name, (2, 2))
+                    mod._refresh_native_capture(root, binary)
+                    self.assertEqual(run.call_count, i)
+                os.utime(binary, (1, 1))
+                run.side_effect = subprocess.TimeoutExpired("swiftc", 60)
+                mod._refresh_native_capture(root, binary)
+                self.assertEqual(binary.read_bytes(), b"helper")
+                self.assertEqual(list(binary.parent.iterdir()), [binary])
+
+
+class NativeCaptureTests(unittest.TestCase):
+    def setUp(self):
+        self.mod = load_auto_record_module()
+        self.bundle = Path("test-bundle")
+        self.video = self.bundle / "recording.mov"
+        self.binary = Path(self.mod.__file__).resolve().parents[1] / ".build" / "skydive-capture"
+        self.rec = self.mod.MacAudioVideoRecorder(
+            self.bundle, self.video, 2, True, True, self.mod.CompressionConfig()
+        )
+        self.popen = self._patch(subprocess, "Popen")
+        self._patch(Path, "mkdir")
+        self.exists = self._patch(os.path, "lexists", return_value=False)
+        self._patch(self.mod.sys, "platform", "darwin")
+        self.version = self._patch(self.mod.platform, "mac_ver", return_value=("15.0", "", ""))
+        self.is_file = self._patch(Path, "is_file", return_value=True)
+        self.access = self._patch(os, "access", return_value=True)
+        self.refresh = self._patch(self.mod, "_refresh_native_capture")
+        env = mock.patch.dict(os.environ, {"SKYDIVE_RECORD_NATIVE": "", "SKYDIVE_CAPTURE_BIN": ""})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def _patch(self, *args, **kwargs):
+        patch = mock.patch.object(*args, **kwargs)
+        self.addCleanup(patch.stop)
+        return patch.start()
+
+    def _helper(self, data, *, eof=True, rc=0):
+        # Use a real pipe for select/read, never a real capture process.
+        read_fd, write_fd = os.pipe()
+        proc = mock.Mock(returncode=rc)
+        proc.stdout = os.fdopen(read_fd, "rb")
+        self.addCleanup(proc.stdout.close)
+        os.write(write_fd, data)
+        if eof:
+            os.close(write_fd)
+        else:
+            self.addCleanup(os.close, write_fd)
+        proc.poll.return_value = None
+        proc.communicate.return_value = (b"", b"frames=12\n")
+        self.popen.return_value = proc
+        return proc
+
+    def test_native_gates_and_explicit_binary(self):
+        with mock.patch.dict(os.environ, {"SKYDIVE_CAPTURE_BIN": "/opt/recorders/capture"}):
+            self.assertEqual(self.mod.native_capture_binary(), Path("/opt/recorders/capture").resolve())
+            self.access.return_value = False
+            self.assertIsNone(self.mod.native_capture_binary())
+            self.access.return_value = True
+            self.refresh.assert_not_called()
+        self.assertEqual(self.mod.native_capture_binary(), self.binary)
+        self.access.assert_called_with(self.binary, os.X_OK)
+        self.access.return_value = False
+        self.assertIsNone(self.mod.native_capture_binary())
+        self.access.return_value = True
+        self.is_file.return_value = False
+        self.assertIsNone(self.mod.native_capture_binary())
+        self.is_file.return_value = True
+        self.version.return_value = ("14.7", "", "")
+        self.assertIsNone(self.mod.native_capture_binary())
+        self.version.return_value = ("26.0", "", "")
+        with mock.patch.dict(os.environ, {"SKYDIVE_RECORD_NATIVE": "0"}):
+            self.assertIsNone(self.mod.native_capture_binary())
+        self.assertEqual(self.mod.native_capture_binary(), self.binary)
+
+    def test_compression_opt_out_keeps_native_audio_and_switches_to_h264(self):
+        self._helper(b"READY mic=1\n")
+        self._patch(Path, "stat", return_value=mock.Mock(st_size=345))
+        self.rec.compression_config = self.mod.load_compression_config({"SKYDIVE_RECORD_COMPRESS": "0"})
+        self.rec.start()
+        self.assertEqual(self.popen.call_args.args[0], [
+            str(self.binary), "--output", str(self.video), "--display", "2",
+            "--codec", "h264", "--width", "0", "--fps", "30", "--audio-bitrate", "160k", "--show-clicks",
+        ])
+        self.assertEqual(self.rec.backend, "skydive-capture")
+        meta = self.rec.metadata(*self.rec.stop())
+        self.assertTrue(meta["audio_mux_ok"])
+        self.assertFalse(meta["video_compressed"])
+        self.assertEqual(meta["mic_lead_ms"], 0)
+
+    def test_ready_modes_use_direct_output_and_report_actual_audio(self):
+        self._patch(Path, "stat", return_value=mock.Mock(st_size=345))
+        mux = self._patch(self.mod, "_run_ffmpeg_to_tmp")
+        for ready, requested, mode, mic in (
+            (b"READY mic=1\n", True, "native_mic+system_audio", True),
+            (b"READY mic=0\n", True, "native_system_audio", False),
+            (b"READY silent\n", False, "none", False),
+        ):
+            with self.subTest(ready=ready):
+                self.popen.reset_mock()
+                proc = self._helper(ready)
+                rec = self.mod.MacAudioVideoRecorder(
+                    self.bundle, self.video, 2, requested, requested, self.mod.CompressionConfig()
+                )
+                rec.start()
+                self.popen.assert_called_once()
+                self.assertEqual(self.popen.call_args.args[0], [
+                    str(self.binary), "--output", str(self.video), "--display", "2",
+                    "--width", "1440", "--fps", "12", "--quality", "45",
+                    "--audio-bitrate", "64k", "--show-clicks" if requested else "--no-mic",
+                ])
+                self.assertIsNone(rec.mic_proc)
+                self.assertTrue(rec.is_alive())
+                meta = rec.metadata(*rec.stop())
+                proc.send_signal.assert_called_once_with(self.mod.signal.SIGINT)
+                self.assertEqual(meta["recorder_backend"], "skydive-capture")
+                self.assertEqual(meta["recorder_stderr"], "frames=12")
+                self.assertEqual(meta["audio_mode"], mode)
+                self.assertEqual(meta["mic_requested"], requested)
+                self.assertEqual(meta["with_mic"], mic)
+                self.assertEqual(meta["audio_mux_ok"], mode != "none")
+                self.assertTrue(meta["video_compressed"])
+                self.assertEqual(meta["video_raw_bytes"], 0)
+        mux.assert_not_called()
+
+    def test_final_packets_override_ready_even_if_process_exits_during_interrupt(self):
+        self._patch(Path, "stat", return_value=mock.Mock(st_size=345))
+        for ready, footer, mode, mic in (
+            (b"READY mic=0\n", b"mic_packets=123 system_packets=321", "native_mic+system_audio", 123),
+            (b"READY mic=1\n", b"mic_packets=0 system_packets=321", "native_system_audio", 0),
+            (b"READY silent\n", b"mic_packets=3 system_packets=0", "native_mic_only", 3),
+            (b"READY mic=0\n", b"mic_packets=0 system_packets=0", "none", 0),
+        ):
+            with self.subTest(footer=footer):
+                proc = self._helper(ready)
+                proc.send_signal.side_effect = ProcessLookupError()
+                proc.communicate.return_value = (b"", b"note\nframes=12 " + footer + b"\n")
+                rec = self.mod.MacAudioVideoRecorder(
+                    self.bundle, self.video, 1, True, False, self.mod.CompressionConfig()
+                )
+                rec.start()
+                meta = rec.metadata(*rec.stop())
+                self.assertEqual(meta["mic_packets"], mic)
+                self.assertEqual(meta["with_mic"], mic > 0)
+                self.assertEqual(meta["audio_mode"], mode)
+                self.assertEqual(meta["audio_mux_ok"], mode != "none")
+
+    def test_partial_ready_timeout_reaps_before_fallback(self):
+        proc = self._helper(b"READY mic=1", eof=False)
+        self._patch(self.mod, "NATIVE_START_TIMEOUT", 0.02)
+        events = []
+        proc.send_signal.side_effect = lambda sig: events.append(sig)
+        proc.terminate.side_effect = lambda: events.append("terminate")
+        proc.kill.side_effect = lambda: events.append("kill")
+        timeout = subprocess.TimeoutExpired("helper", 2)
+        proc.communicate.side_effect = [timeout, timeout, (b"", b"killed")]
+        def unlink(**kwargs):
+            self.assertEqual(proc.communicate.call_count, 3)
+            events.append("unlink")
+        self._patch(Path, "unlink", side_effect=unlink)
+        self.popen.side_effect = lambda cmd, **kwargs: events.append(cmd[0]) or proc
+        self.rec.ffmpeg_bin = "ffmpeg"
+        self.rec.use_external_mic = True
+        self.rec.start()
+        self.assertEqual(events, [
+            str(self.binary), self.mod.signal.SIGINT, "terminate", "kill", "unlink",
+            "ffmpeg", "/usr/sbin/screencapture",
+        ])
+        self.assertEqual(self.rec.backend, "screencapture")
+
+    def test_exit_before_ready_falls_back_but_exit_after_ready_never_rewrites(self):
+        unlink = self._patch(Path, "unlink")
+        self.rec.use_external_mic = False
+        failed = self._helper(b"", rc=1)
+        failed.poll.return_value = 1
+        self.rec.start()
+        self.assertEqual(self.popen.call_args.args[0][0], "/usr/sbin/screencapture")
+        failed.communicate.assert_called_once()
+        unlink.assert_called_once()
+        self.popen.reset_mock()
+        unlink.reset_mock()
+        mux = self._patch(self.mod, "_run_ffmpeg_to_tmp")
+        proc = self._helper(b"READY mic=1\n", rc=1)
+        proc.poll.return_value = 1
+        self.rec.start()
+        self.assertFalse(self.rec.is_alive())
+        self.assertEqual(self.rec.stop(), (1, "frames=12", False))
+        self.popen.assert_called_once()
+        proc.send_signal.assert_not_called()
+        unlink.assert_not_called()
+        mux.assert_not_called()
+
+    def test_existing_output_is_never_touched(self):
+        self.exists.return_value = True
+        with self.assertRaises(FileExistsError):
+            self.rec.start()
+        self.popen.assert_not_called()
+
+    def test_failed_fallback_screen_launch_also_stops_mic(self):
+        self.version.return_value = ("14.7", "", "")
+        self.rec.ffmpeg_bin = "ffmpeg"
+        self.rec.use_external_mic = True
+        mic = self._helper(b"")
+        self.popen.side_effect = [mic, FileNotFoundError("screencapture")]
+        with self.assertRaises(FileNotFoundError):
+            self.rec.start()
+        mic.send_signal.assert_called_once_with(self.mod.signal.SIGINT)
+        mic.communicate.assert_called_once()
+
+
+class FallbackSyncTests(unittest.TestCase):
+    def setUp(self):
+        self.mod = load_auto_record_module()
+        self.video, self.wav = Path("recording.mov"), Path(".mic.wav")
+
+    def test_both_interrupts_precede_either_wait(self):
+        rec = self.mod.MacAudioVideoRecorder(Path("."), self.video, 1, True, False)
+        events = []
+        def process(name):
+            proc = mock.Mock(returncode=0)
+            proc.poll.return_value = None
+            proc.send_signal.side_effect = lambda sig: events.append((name, sig))
+            proc.communicate.side_effect = lambda **kw: events.append((name, "wait")) or (b"", b"")
+            return proc
+        rec.rec_proc = process("video")
+        rec.mic_proc = process("mic")
+        with mock.patch.object(Path, "exists", return_value=False):
+            rec.stop()
+        self.assertEqual(events, [
+            ("video", self.mod.signal.SIGINT), ("mic", self.mod.signal.SIGINT),
+            ("video", "wait"), ("mic", "wait"),
+        ])
+
+    def mux(self, timing, compress=True):
+        return self.mod.build_audio_mux_cmd(
+            "ffmpeg", self.video, self.wav, Path("muxed.mov"),
+            has_system_audio=timing.has_system_audio, timing=timing, compress=compress,
+        )
+
+    def probe(self, streams):
+        result = {"streams": streams, "format": {"duration": "110", "start_time": "2"}}
+        with mock.patch.object(subprocess, "check_output", return_value=json.dumps(result)) as probe, \
+             mock.patch.object(self.mod.wave, "open") as wav:
+            pcm = wav.return_value.__enter__.return_value
+            pcm.getframerate.return_value = 48000
+            pcm.getnframes.return_value = 100 * 48000
+            timing = self.mod.probe_capture_timing(self.video, self.wav, "ffprobe")
+        self.assertNotIn("-select_streams", probe.call_args.args[0])
+        return timing
+
+    def test_system_duration_and_late_first_pts_are_independent_of_video_length(self):
+        timing = self.probe([
+            {"codec_type": "audio", "start_time": "2.250", "duration": "99"},
+            {"codec_type": "video", "start_time": "2", "duration": "105"},
+        ])
+        self.assertAlmostEqual(timing.drift_ratio, 100 / 99)
+        self.assertEqual(timing.mic_lead_ms, 750)
+        for compress in (False, True):
+            cmd = self.mux(timing, compress)
+            graph = cmd[cmd.index("-filter_complex") + 1]
+            self.assertIn("adelay=250", graph.split(";")[0])
+            self.assertIn("atrim=start=0.750,asetpts=PTS-STARTPTS", graph.split(";")[1])
+            self.assertIn("duration=longest", graph)
+            self.assertIn("alimiter=limit=0.95:latency=1", graph)
+            self.assertIn("apad", graph)
+            self.assertEqual(float(cmd[cmd.index("-t") + 1]), 105)
+            self.assertNotIn("-shortest", cmd)
+
+    def test_system_starts_before_video_and_unknown_audio_duration_uses_video(self):
+        timing = self.probe([
+            {"codec_type": "video", "start_time": "2.125", "duration": "100.250"},
+            {"codec_type": "audio", "start_time": "2", "duration": "N/A"},
+        ])
+        self.assertEqual(timing.sys_a_dur, 0)
+        self.assertEqual(timing.mic_lead_ms, -250)
+        cmd = self.mux(timing, False)
+        self.assertEqual(float(cmd[cmd.index("-itsoffset") + 1]), -0.125)
+        self.assertLess(cmd.index("-itsoffset"), cmd.index("-i"))
+        graph = cmd[cmd.index("-filter_complex") + 1]
+        self.assertIn("atrim=start=0.125", graph.split(";")[0])
+        self.assertIn("adelay=250", graph.split(";")[1])
+
+    def test_mic_only_signed_offsets_and_drift_fuse(self):
+        for ref, duration, expected in (
+            (10, 11, "atrim=start=1.000"), (10, 9, "adelay=1000"),
+            (10, 10.05, None), (10, 9.95, None), (10, 0, None),
+            (10, 13, "atrim=start=3.000"), (10, 7, "adelay=3000"),
+            (10, 13.001, None), (10, 6.999, None), (300, 303.001, None),
+            (0.249, 1.249, None), (0.250, 1.250, "atrim=start=1.000"),
+            (119.999, 121.999, "atrim=start=2.000"), (120, 122, None),
+            (120, 121.8, "atrim=start=1.800"), (120, 118.2, "adelay=1800"),
+            (120, 121.801, None), (120, 118.199, None),
+        ):
+            with self.subTest(ref=ref, duration=duration):
+                timing = self.mod.CaptureTiming(video_dur=ref, mic_dur=duration)
+                cmd = self.mux(timing)
+                graph = cmd[cmd.index("-af") + 1]
+                if expected:
+                    self.assertIn(expected, graph)
+                else:
+                    self.assertNotIn("atrim", graph)
+                    self.assertNotIn("adelay", graph)
+                self.assertIn("apad", graph)
+                self.assertNotIn("-shortest", cmd)
+                self.assertEqual(float(cmd[cmd.index("-t") + 1]), ref)
+
+    def test_system_reference_controls_ratio_gate_and_shift_includes_first_pts(self):
+        timing = self.mod.CaptureTiming(
+            True, video_dur=125, sys_a_dur=119, mic_dur=121, sys_offset=0.25,
+        )
+        self.assertEqual(timing.mic_lead_ms, 1750)
+        long_clip = timing._replace(video_dur=119, sys_a_dur=120, mic_dur=122)
+        self.assertEqual(long_clip.mic_sync, (0, "abnormal_drift"))
+        graph = self.mux(long_clip)
+        system, mic, _ = graph[graph.index("-filter_complex") + 1].split(";")
+        self.assertIn("adelay=250", system)
+        self.assertNotIn("atrim", mic)
+        self.assertNotIn("adelay", mic)
+
+    def test_early_exit_skips_mic_shift_but_keeps_system_pts(self):
+        timing = self.mod.CaptureTiming(True, video_dur=10, sys_a_dur=10, mic_dur=11, sys_offset=0.25)
+        self.assertEqual(timing.mic_lead_ms, 750)
+        for early in ("video", "mic", "signal_race"):
+            with self.subTest(early=early), tempfile.TemporaryDirectory() as td:
+                bundle = Path(td)
+                rec = self.mod.MacAudioVideoRecorder(
+                    bundle, bundle / "recording.mov", 1, True, False, self.mod.CompressionConfig(False)
+                )
+                rec.ffmpeg_bin = "ffmpeg"
+                rec.use_external_mic = True
+                rec.video_path.write_bytes(b"raw")
+                rec.mic_wav_path.write_bytes(b"x" * 2048)
+                rec.rec_proc, rec.mic_proc = mock.Mock(), mock.Mock()
+                for name, proc in (("video", rec.rec_proc), ("mic", rec.mic_proc)):
+                    proc.poll.return_value = 1 if name == early else None
+                    proc.communicate.return_value = (b"", b"")
+                if early == "signal_race":
+                    rec.mic_proc.send_signal.side_effect = ProcessLookupError()
+
+                def fake_mux(cmd, out, **kwargs):
+                    out.write_bytes(b"muxed")
+                    return True, ""
+
+                with mock.patch.object(self.mod, "probe_capture_timing", return_value=timing), \
+                     mock.patch.object(self.mod, "_run_ffmpeg_to_tmp", side_effect=fake_mux) as mux:
+                    meta = rec.metadata(*rec.stop())
+                self.assertTrue(meta["audio_mux_ok"])
+                self.assertEqual(meta["mic_lead_ms"], 0)
+                cmd = mux.call_args.args[0]
+                system, mic, _ = cmd[cmd.index("-filter_complex") + 1].split(";")
+                self.assertIn("adelay=250", system)
+                self.assertNotIn("atrim", mic)
+                self.assertNotIn("adelay", mic)
+                rec.rec_proc.communicate.assert_called_once()
+                rec.mic_proc.communicate.assert_called_once()
+
+    def test_real_ffmpeg_short_mic_does_not_truncate_video(self):
+        ffmpeg = self.mod.find_media_tool("ffmpeg")
+        ffprobe = self.mod.find_media_tool("ffprobe")
+        if not ffmpeg or not ffprobe:
+            self.skipTest("ffmpeg/ffprobe not installed")
+        with tempfile.TemporaryDirectory() as td:
+            bundle = Path(td)
+            video = bundle / "recording.mov"
+            rec = self.mod.MacAudioVideoRecorder(
+                bundle, video, 1, True, False, self.mod.CompressionConfig(enabled=False)
+            )
+            # Synthetic files only. Exercise the actual copy mux without requiring VideoToolbox.
+            subprocess.run([
+                ffmpeg, "-nostdin", "-v", "error",
+                "-f", "lavfi", "-i", "color=size=160x90:rate=12:duration=10",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=1:sample_rate=48000",
+                "-map", "0:v", "-c:v", "mpeg4", str(video),
+                "-map", "1:a", "-c:a", "pcm_s16le", str(rec.mic_wav_path),
+            ], check=True, timeout=30)
+            meta = rec.metadata(*rec.stop())
+            self.assertTrue(meta["audio_mux_ok"])
+            self.assertEqual(meta["mic_lead_ms"], 0)
+            self.assertTrue(rec.mic_wav_path.exists())  # >3s mismatch: retain for diagnosis.
+            raw = subprocess.check_output([
+                ffprobe, "-v", "error", "-show_entries", "stream=codec_type,duration",
+                "-of", "json", str(video),
+            ], text=True, timeout=10)
+            durations = {s["codec_type"]: float(s["duration"]) for s in json.loads(raw)["streams"]}
+            self.assertAlmostEqual(durations["video"], 10, delta=0.1)
+            self.assertAlmostEqual(durations["audio"], durations["video"], delta=0.1)
+
+    def test_missing_or_failed_probe_never_pads_forever_or_truncates(self):
+        with mock.patch.object(subprocess, "check_output", side_effect=OSError("no probe")) as probe:
+            missing = self.mod.probe_capture_timing(self.video, self.wav, None)
+            probe.assert_not_called()
+            failed = self.mod.probe_capture_timing(self.video, self.wav, "ffprobe")
+        for timing in (missing, failed):
+            self.assertIsNone(timing.drift_ratio)
+            cmd = self.mux(timing)
+            self.assertNotIn("-shortest", cmd)
+            self.assertNotIn("-t", cmd)
+            self.assertNotIn("apad", " ".join(cmd))
+
+
 class RecorderCompressionFallbackTests(unittest.TestCase):
     def test_hevc_mux_success_replaces_atomically_and_cleans_mic(self):
         mod = load_auto_record_module()
@@ -230,15 +672,19 @@ class RecorderCompressionFallbackTests(unittest.TestCase):
                 Path(cmd[-1]).write_bytes(b"HEVC-COMPRESSED")
                 return subprocess.CompletedProcess(cmd, 0, b"", b"")
 
-            with mock.patch.object(mod, "probe_has_audio_stream", return_value=True), \
+            timing = mod.CaptureTiming(True, video_dur=10, sys_a_dur=10, mic_dur=11)
+            with mock.patch.object(mod, "probe_capture_timing", return_value=timing), \
                  mock.patch.object(mod.subprocess, "run", side_effect=fake_run):
                 _rc, _err, mux_ok = rec.stop()
 
             self.assertTrue(mux_ok)
             self.assertTrue(rec.video_compressed)
             self.assertEqual(rec.raw_video_bytes, 9000)
+            self.assertEqual(rec.metadata(_rc, _err, mux_ok)["mic_lead_ms"], 1000)
             self.assertEqual(len(calls), 1)
             self.assertIn("hevc_videotoolbox", calls[0])
+            self.assertEqual(calls[0][calls[0].index("-fps_mode") + 1], "cfr")
+            self.assertIn("atrim=start=1.000", calls[0][calls[0].index("-filter_complex") + 1])
             self.assertEqual(video.read_bytes(), b"HEVC-COMPRESSED")
             self.assertFalse(mic.exists())
             self.assertFalse((bundle / ".recording.muxed.mov").exists())
@@ -275,7 +721,8 @@ class RecorderCompressionFallbackTests(unittest.TestCase):
                 Path(cmd[-1]).write_bytes(b"COPY-MUXED-VIDEO")
                 return subprocess.CompletedProcess(cmd, 0, b"", b"")
 
-            with mock.patch.object(mod, "probe_has_audio_stream", return_value=True), \
+            timing = mod.CaptureTiming(True, video_dur=105, sys_a_dur=100, mic_dur=99.75)
+            with mock.patch.object(mod, "probe_capture_timing", return_value=timing) as probe, \
                  mock.patch.object(mod.subprocess, "run", side_effect=fake_run):
                 _rc, _err, mux_ok = rec.stop()
 
@@ -284,6 +731,12 @@ class RecorderCompressionFallbackTests(unittest.TestCase):
             self.assertEqual(len(calls), 2)
             self.assertIn("hevc_videotoolbox", calls[0])
             self.assertIn("copy", calls[1])
+            self.assertNotIn("-fps_mode", calls[1])
+            self.assertEqual(rec.metadata(_rc, _err, mux_ok)["mic_lead_ms"], -250)
+            probe.assert_called_once_with(video, mic, rec.ffprobe_bin)
+            for cmd in calls:
+                self.assertIn("adelay=250", cmd[cmd.index("-filter_complex") + 1])
+                self.assertEqual(float(cmd[cmd.index("-t") + 1]), 105)
             self.assertEqual(video.read_bytes(), b"COPY-MUXED-VIDEO")
             self.assertFalse(mic.exists())
             self.assertFalse((bundle / ".recording.muxed.mov").exists())
@@ -319,13 +772,21 @@ class RecorderCompressionFallbackTests(unittest.TestCase):
                 Path(cmd[-1]).write_bytes(b"SAFE-COPY-MUX")
                 return subprocess.CompletedProcess(cmd, 0, b"", b"")
 
-            with mock.patch.object(mod, "probe_has_audio_stream", return_value=False), \
+            # Only the ratio guard trips: the raw lead is still within three seconds.
+            timing = mod.CaptureTiming(video_dur=150, mic_dur=147.2)
+            with mock.patch.object(mod, "probe_capture_timing", return_value=timing), \
                  mock.patch.object(mod.subprocess, "run", side_effect=fake_run):
                 _rc, _err, mux_ok = rec.stop()
 
             self.assertTrue(mux_ok)
             self.assertFalse(rec.video_compressed)
             self.assertEqual(len(calls), 2)
+            for cmd in calls:
+                self.assertIn("apad", cmd[cmd.index("-af") + 1])
+                self.assertNotIn("adelay", cmd[cmd.index("-af") + 1])
+                self.assertEqual(float(cmd[cmd.index("-t") + 1]), 150)
+            self.assertEqual(rec.metadata(_rc, _err, mux_ok)["mic_lead_ms"], 0)
+            self.assertEqual(mic.read_bytes(), b"WAV-DATA" * 300)
             self.assertEqual(video.read_bytes(), b"SAFE-COPY-MUX")
 
     def test_video_only_hevc_compress_and_failure_preserves_original(self):
@@ -371,6 +832,7 @@ class RecorderCompressionFallbackTests(unittest.TestCase):
 
             def ok_run(cmd, **kwargs):
                 self.assertIn("hevc_videotoolbox", cmd)
+                self.assertEqual(cmd[cmd.index("-fps_mode") + 1], "cfr")
                 self.assertIn("0:a?", cmd)
                 Path(cmd[-1]).write_bytes(b"SMALL-HEVC")
                 return subprocess.CompletedProcess(cmd, 0, b"", b"")
