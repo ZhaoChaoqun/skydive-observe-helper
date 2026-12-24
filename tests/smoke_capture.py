@@ -73,6 +73,8 @@ def check_capture():
         assert meta["audio_mode"] == "native_mic+system_audio"
         for counter in ("conversion_errors", "late_samples", "overflow_samples"):
             assert f"{counter}=0" in meta["recorder_stderr"]
+        mic_start = re.search(r"\bmic_start_sample=(\d+)", meta["recorder_stderr"])
+        assert mic_start and int(mic_start[1]) < 4800, "Mic started >=100 ms after video"
         outputs = {f.name: f.stat().st_size for f in root.iterdir()}
         print("Output directory:", outputs)
         assert list(outputs) == [out.name]

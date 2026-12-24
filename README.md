@@ -44,7 +44,7 @@ skydive-observe-helper/
 make install
 ```
 
-This compiles the probes, builds `.build/skydive-capture` on macOS 15+ and symlinks `bin/skydive-auto-record` to `~/.local/bin/skydive-auto-record`. To build just the recorder with a macOS 15+ SDK, run `make build-capture`. Grant screen/system audio recording and microphone permissions to the launching application. `--no-mic` disables both audio sources.
+This compiles the probes, builds `.build/skydive-capture` on macOS 15+ and symlinks `bin/skydive-auto-record` to `~/.local/bin/skydive-auto-record`. The CLI also builds a missing helper or refreshes it when a Swift source or the embedded Info.plist changes. It replaces the binary atomically after a successful build. Run `make build-capture` with a macOS 15+ SDK before the first recording to avoid a cold compile. Grant screen/system audio recording and microphone permissions to the launching application. `--no-mic` disables both audio sources.
 
 ### 2. Run the Auto-Recording Helper Daemon
 
@@ -58,15 +58,16 @@ skydive-auto-record compact              # Compress existing non-HEVC recording.
 
 - **Copilot Skydive** archives land in `~/Desktop/copilot-skydive-logs/copilot-auto-<sid>-<YYYYMMDD-HHMMSS>/` (`recording.mov`, sliced `events.jsonl`, `frames/`, `summary.md`, `summary.meta.json`).
 - **ChatGPT Skydive** archives land in `~/Desktop/skydive-logs/auto-s<N>-<YYYYMMDD-HHMMSS>/` (`recording.mov`, `sd.sh media` logs, `sd.sh all` network/HTTP/DB/probe/overlay/pcap session).
-- **Native recording (macOS 15+)**: one ScreenCaptureKit stream requests screen, system audio and the default microphone. VideoToolbox writes hardware HEVC (`hvc1`, up to 1440 px wide at 12 fps by default) straight to a fragmented MOV. Both audio sources are mixed into one 48 kHz mono AAC track using host timestamps relative to the first screen frame. Missing samples leave silence; the last image holds on static desktops. SIGINT and SIGTERM drain both tracks to a common endpoint without a second encode.
-- **Microphone recovery**: if ScreenCaptureKit accepts the microphone but delivers no packets, the same process uses AVFoundation for that input only and converts its timestamps to the host clock. It releases that input when stream packets return. Late device startup leaves an initial gap rather than shifting the voice. With unavailable mic permissions the recorder keeps system sound. See `recorder_backend`, `audio_mode`, packet counts and `recorder_stderr` in `summary.meta.json` for the actual path, first samples and peaks.
-- **Fallback**: if the native helper is unavailable or fails before `READY`, use `screencapture` with an external FFmpeg mic when available. Both receive SIGINT before either is reaped. Resampling accounts for timestamp gaps during capture. The mux compares mic duration to system audio (or video if unavailable), skips static mic correction above 1.5% drift, and pads/trims to the measured video duration. Hardware HEVC failure falls back to stream copy. After `READY`, an error is reported without replacing the native file.
+- **Native recording (macOS 15+)**: ScreenCaptureKit supplies video and system audio. The same Swift process opens the default microphone through AVFoundation before starting screen capture. The mixer places each packet by host-clock timestamp relative to the first video frame, leaves silence for gaps and soft-limits loud peaks into a single 48 kHz mono AAC track. VideoToolbox writes HEVC (`hvc1`, up to 1440 px wide at 12 fps by default) directly to a fragmented MOV.
+- **Device and encoder recovery**: Core Audio default-input notifications and session errors rebind the microphone without restarting screen capture. Missing mic permission or hardware leaves system sound available. Static desktops and brief stalls hold the last frame. SIGINT and SIGTERM drain both tracks to a common endpoint; an unrecoverable stall attempts to finish the partial recording and reports failure. Check `recorder_backend`, `audio_mode`, `mic_lead_ms`, packet counts and `recorder_stderr` in `summary.meta.json`.
+- **Fallback**: if the native helper is unavailable or fails before `READY`, use `screencapture` with an external FFmpeg mic when available. Both receive SIGINT before either is reaped. The mux estimates mic lead from continuous system audio (or video), accounting for the first PTS. It skips correction if a recorder exited early, bounds shifts to 3 s and requires at least 250 ms of mic audio after trimming. The 1.5% drift check applies only to references of at least 120 s. Abnormal drift keeps `.mic.wav` for diagnosis. Audio is padded/trimmed to video duration. HEVC failure falls back to stream copy. After `READY`, an error is reported without replacing the native file.
 - **Retention**: completed bundles older than 60s are pruned oldest-first when an output directory exceeds `3.0 GB`.
 
 | Environment Variable | Default | Description |
 | --- | --- | --- |
 | `SKYDIVE_RECORD_NATIVE` | `1` | Set to `0` to force the legacy recording path. |
-| `SKYDIVE_RECORD_COMPRESS` | `1` | Set to `0` to disable HEVC and use the legacy path with `-c:v copy`. |
+| `SKYDIVE_CAPTURE_BIN` | unset | Explicit native executable; bypasses the local build and mtime check. |
+| `SKYDIVE_RECORD_COMPRESS` | `1` | Set to `0` for native H.264 at display resolution, 30 fps and 160k AAC, or stream copy on the legacy path. |
 | `SKYDIVE_RECORD_MAX_WIDTH` | `1440` | Max video width (never upscales; keeps even dimensions). |
 | `SKYDIVE_RECORD_FPS` | `12` | Output frame rate for compressed recordings. |
 | `SKYDIVE_RECORD_HEVC_QUALITY` | `45` | HEVC quality 1–100; scales the native bitrate budget or sets FFmpeg `-q:v`. |

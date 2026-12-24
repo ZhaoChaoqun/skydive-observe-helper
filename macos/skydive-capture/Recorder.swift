@@ -12,6 +12,7 @@ struct Options {
     var display = 1
     var width = 1440
     var fps = 12
+    var codec: AVVideoCodecType = .hevc
     var quality = 45
     var audioBitrate = 64_000
     var audio = true
@@ -25,6 +26,12 @@ struct Options {
             case "--no-mic": audio = false
             case "--show-clicks": clicks = true
             case "--output": path = args.next()
+            case "--codec":
+                switch args.next() {
+                case "h264": codec = .h264
+                case "hevc": codec = .hevc
+                default: throw CaptureError("Expected --codec hevc or h264")
+                }
             default:
                 guard var raw = args.next() else { throw CaptureError("Missing value for \(flag)") }
                 if flag == "--audio-bitrate", raw.lowercased().hasSuffix("k") {
@@ -33,7 +40,7 @@ struct Options {
                 guard let value = Int(raw) else { throw CaptureError("Invalid \(flag)") }
                 switch flag {
                 case "--display" where value >= 1: display = value
-                case "--width" where (16...8192).contains(value): width = value
+                case "--width" where value == 0 || (16...8192).contains(value): width = value
                 case "--fps" where (1...60).contains(value): fps = value
                 case "--quality" where (1...100).contains(value): quality = value
                 case "--audio-bitrate" where (16_000...320_000).contains(value): audioBitrate = value
@@ -63,14 +70,8 @@ final class Recorder: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Sen
     private var draining = false
     private var finishing = false
     private var streamError: Error?
-    private var switching = false
-    private var microphoneID: String?
-    private var nextDeviceCheck = 0.0
+    private var microphone: Microphone?
     private var micDeadline = 0.0
-    private var lastStreamMic = 0.0
-    private var recoveryMic: Microphone?
-    private var lastRecoveryPacket = 0.0
-    private var routeGeneration = 0
 
     // Keep the main run loop alive for Core Audio route / capture notifications.
     static func main() {
@@ -94,11 +95,10 @@ final class Recorder: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Sen
                 if !mic { report("Microphone permission unavailable; recording system audio only") }
             }
             let recorder = try Recorder(options, display: displays[options.display - 1], allowMic: mic)
-            try await recorder.stream.startCapture()
             let result = await withCheckedContinuation { waiter in
                 recorder.queue.async {
                     recorder.waiter = waiter
-                    recorder.installControls()
+                    recorder.start()
                 }
             }
             withExtendedLifetime(recorder) { exit(result) }
@@ -115,7 +115,8 @@ final class Recorder: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Sen
         let config = SCStreamConfiguration()
         let size = filter.contentRect.size
         guard size.width > 0, size.height > 0 else { throw CaptureError("Empty display") }
-        config.width = min(Int(size.width * CGFloat(filter.pointPixelScale)), options.width) & ~1
+        let nativeWidth = Int(size.width * CGFloat(filter.pointPixelScale))
+        config.width = min(nativeWidth, options.width == 0 ? nativeWidth : options.width) & ~1
         config.height = max(2, Int((size.height * CGFloat(config.width) / size.width / 2).rounded()) * 2)
         config.pixelFormat = kCVPixelFormatType_32BGRA
         config.queueDepth = 6
@@ -126,8 +127,8 @@ final class Recorder: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Sen
         config.sampleRate = AudioTimeline.rate
         config.channelCount = 2
         followMic = allowMic
-        microphoneID = allowMic ? AVCaptureDevice.default(for: .audio)?.uniqueID : nil
-        config.captureMicrophone = microphoneID != nil
+        // The replayd microphone can be silent even when authorization succeeds.
+        config.captureMicrophone = false
         configuration = config
         movie = try Movie(options, width: config.width, height: config.height)
         super.init()
@@ -135,13 +136,29 @@ final class Recorder: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Sen
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
         if options.audio {
             try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue)
-            if allowMic { try stream.addStreamOutput(self, type: .microphone, sampleHandlerQueue: queue) }
+        }
+    }
+
+    private func start() {
+        if followMic {
+            microphone = Microphone(queue: queue) { [weak self] sample, pts in
+                guard let self, !self.draining, !self.finishing else { return }
+                do { try self.movie.receive(sample, type: .microphone, hostTime: pts) }
+                catch { self.fail(error) }
+            }
+            microphone?.start()
+        }
+        stream.startCapture { [self] error in
+            queue.async { [self] in
+                guard !finishing, stopTime == nil else { return }
+                if let error { fail(error); return }
+                installControls()
+            }
         }
     }
 
     private func installControls() {
-        lastStreamMic = now.seconds
-        micDeadline = lastStreamMic + 1.5
+        micDeadline = now.seconds + 1.5
         for sig in [SIGINT, SIGTERM] {
             signal(sig, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: sig, queue: queue)
@@ -165,32 +182,11 @@ final class Recorder: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Sen
             if let stopTime {
                 if (time - stopTime).seconds > 5 { throw CaptureError("Capture drain timed out") }
                 if !draining { return }
-            } else if followMic, !switching, time.seconds >= nextDeviceCheck {
-                nextDeviceCheck = time.seconds + 1
-                refreshMicrophone()
-            }
-            if stopTime == nil, configuration.captureMicrophone, !switching {
-                if recoveryMic != nil, time.seconds - lastRecoveryPacket > 3 {
-                    // A route can restart under the same device UID.
-                    stopRecovery()
-                }
-                if recoveryMic == nil, time.seconds - lastStreamMic > (movie.micPackets == 0 ? 0.2 : 0.5) {
-                    recoverMissingMic()
-                }
             }
             if try movie.pump(now: time) {
-                finishing = true
-                timer?.cancel()
-                movie.writer.finishWriting { [self] in
-                    if movie.writer.status != .completed || streamError != nil {
-                        report("Capture failed: \(String(describing: movie.writer.error ?? streamError))")
-                        waiter?.resume(returning: 1)
-                    } else {
-                        waiter?.resume(returning: 0)
-                    }
-                }
+                finish()
             } else if !announced, movie.ready,
-                      !configuration.captureMicrophone || movie.micPackets > 0 || time.seconds >= micDeadline {
+                      !followMic || movie.micPackets > 0 || time.seconds >= micDeadline {
                 let mode = configuration.capturesAudio ? (movie.micPackets > 0 ? "mic=1" : "mic=0") : "silent"
                 FileHandle.standardOutput.write(Data("READY \(mode)\n".utf8))
                 announced = true
@@ -198,67 +194,14 @@ final class Recorder: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Sen
         } catch { fail(error) }
     }
 
-    private func refreshMicrophone() {
-        let current = AVCaptureDevice.default(for: .audio)?.uniqueID
-        let previous = microphoneID
-        guard current != previous else { return }
-        stopRecovery()
-        lastStreamMic = now.seconds
-        switching = true
-        configuration.captureMicrophone = current != nil
-        configuration.microphoneCaptureDeviceID = current
-        stream.updateConfiguration(configuration) { [self] error in
-            queue.async { [self] in
-                switching = false
-                if let error {
-                    configuration.microphoneCaptureDeviceID = previous
-                    configuration.captureMicrophone = previous != nil
-                    report("Microphone route change: \(error.localizedDescription)")
-                } else {
-                    microphoneID = current
-                }
-            }
-        }
-    }
-
-    private func stopRecovery() {
-        routeGeneration &+= 1
-        recoveryMic?.stop()
-        recoveryMic = nil
-    }
-
-    private func recoverMissingMic() {
-        lastStreamMic = now.seconds
-        lastRecoveryPacket = lastStreamMic
-        let generation = routeGeneration
-        guard let device = AVCaptureDevice.default(for: .audio) else { return }
-        do {
-            recoveryMic = try Microphone(device: device, queue: queue) { [weak self] sample, hostTime in
-                guard let self, self.routeGeneration == generation, !self.draining, !self.finishing else { return }
-                self.lastRecoveryPacket = self.now.seconds
-                do { try self.movie.receive(sample, type: .microphone, hostTime: hostTime) }
-                catch { self.fail(error) }
-            }
-            report("SCStream microphone stalled; using host-clock AVCaptureSession microphone")
-        } catch {
-            lastStreamMic += 5
-            report("Microphone unavailable: \(error.localizedDescription)")
-        }
-    }
-
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
         guard !draining, !finishing else { return }
-        let before = movie.micPackets
         do { try movie.receive(sample, type: type) } catch { fail(error) }
-        if movie.micPackets > before {
-            lastStreamMic = now.seconds
-            if recoveryMic != nil { stopRecovery() }
-        }
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         queue.async { [self] in
-            guard stopTime == nil else { return }
+            guard !finishing, stopTime == nil else { return }
             streamError = error
             stopTime = now
             drain()
@@ -266,10 +209,11 @@ final class Recorder: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Sen
     }
 
     private func stop() {
-        guard stopTime == nil else { return }
+        guard !finishing, stopTime == nil else { return }
         stopTime = now
         stream.stopCapture { [self] error in
             queue.async { [self] in
+                guard !finishing else { return }
                 streamError = error
                 drain()
             }
@@ -277,7 +221,8 @@ final class Recorder: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Sen
     }
 
     private func drain() {
-        stopRecovery()
+        microphone?.stop()
+        microphone = nil
         do {
             try movie.stop(at: stopTime!)
             draining = true
@@ -285,9 +230,32 @@ final class Recorder: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Sen
         } catch { fail(error) }
     }
 
-    private func fail(_ error: Error) -> Never {
-        report("Capture failed: \(error)")
-        if movie.writer.status == .writing { movie.writer.cancelWriting() }
-        exit(1)
+    private func finish() {
+        guard !finishing else { return }
+        finishing = true
+        timer?.cancel()
+        microphone?.stop()
+        microphone = nil
+        guard movie.writer.status == .writing else {
+            report("Capture ended before finalization: \(String(describing: movie.writer.error))")
+            waiter?.resume(returning: 1)
+            return
+        }
+        movie.writer.finishWriting { [self] in
+            queue.async { [self] in
+                let ok = movie.writer.status == .completed && streamError == nil
+                if !ok { report("Capture incomplete: \(String(describing: movie.writer.error ?? streamError))") }
+                waiter?.resume(returning: ok ? 0 : 1)
+            }
+        }
+    }
+
+    private func fail(_ error: Error) {
+        guard !finishing else { return }
+        report("Capture failed; preserving written fragments: \(error)")
+        streamError = error
+        if stopTime == nil { stream.stopCapture(completionHandler: nil) }
+        movie.sealPartial()
+        finish()
     }
 }

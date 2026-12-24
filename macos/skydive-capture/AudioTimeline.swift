@@ -46,7 +46,16 @@ struct AudioTimeline {
         var result = [Float](repeating: 0, count: count)
         for i in result.indices {
             let slot = (cursor + i) % slots.count
-            result[i] = max(-1, min(1, slots[slot]))
+            // Unity gain and slope up to the knee, then smoothly approach
+            // 0.95 to leave headroom for AAC intersample peaks.
+            let value = slots[slot]
+            let magnitude = abs(value)
+            if magnitude > 0.85 {
+                let limited = 0.85 + 0.10 * tanh((magnitude - 0.85) / 0.10)
+                result[i] = value < 0 ? -limited : limited
+            } else {
+                result[i] = value
+            }
             slots[slot] = 0
         }
         cursor += count

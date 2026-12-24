@@ -41,6 +41,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import wave
@@ -545,13 +546,52 @@ def find_media_tool(name: str) -> str | None:
     return None
 
 
+def _refresh_native_capture(source: Path, binary: Path) -> None:
+    """Publish a complete executable on the same filesystem, never compile over a live helper."""
+    swift = sorted(source.glob("*.swift"))
+    plist = source / "Info.plist"
+    if not swift or not plist.is_file():
+        return
+    try:
+        inputs = [*swift, plist]
+        if binary.is_file() and os.access(binary, os.X_OK):
+            if binary.stat().st_mtime_ns >= max(path.stat().st_mtime_ns for path in inputs):
+                return
+        compiler = find_media_tool("swiftc")
+        if not compiler:
+            return
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".capture-build-", dir=binary.parent) as tmp:
+            staged = Path(tmp) / binary.name
+            cmd = [
+                compiler, "-target", f"{platform.machine()}-apple-macosx15.0", "-parse-as-library",
+                "-warnings-as-errors", "-O", *map(str, swift), "-o", str(staged),
+                "-Xlinker", "-sectcreate", "-Xlinker", "__TEXT",
+                "-Xlinker", "__info_plist", "-Xlinker", str(plist),
+            ]
+            result = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.PIPE, text=True, timeout=60)
+            if result.returncode or not staged.is_file() or not staged.stat().st_size or not os.access(staged, os.X_OK):
+                log(f"WARN native capture build failed: {result.stderr[-500:]}")
+                return
+            os.replace(staged, binary)
+    except (OSError, subprocess.SubprocessError) as exc:
+        log(f"WARN could not refresh native capture helper: {exc}")
+
+
 def native_capture_binary() -> Path | None:
     if sys.platform != "darwin" or not _parse_bool_env(os.environ.get("SKYDIVE_RECORD_NATIVE"), True):
         return None
     major = platform.mac_ver()[0].partition(".")[0]
     if not major.isdigit() or int(major) < 15:
         return None
-    binary = Path(__file__).resolve().parents[1] / ".build" / "skydive-capture"
+    override = os.environ.get("SKYDIVE_CAPTURE_BIN", "").strip()
+    if override:
+        binary = Path(override).expanduser().resolve()
+    else:
+        root = Path(__file__).resolve().parents[1]
+        binary = root / ".build" / "skydive-capture"
+        _refresh_native_capture(root / "macos" / "skydive-capture", binary)
     return binary if binary.is_file() and os.access(binary, os.X_OK) else None
 
 
@@ -559,11 +599,12 @@ def build_native_capture_cmd(
     binary: Path, video_path: Path, display: int, config: CompressionConfig,
     *, with_mic: bool, show_clicks: bool,
 ) -> list[str]:
-    cmd = [
-        str(binary), "--output", str(video_path), "--display", str(display),
-        "--width", str(config.max_width), "--fps", str(config.fps),
-        "--quality", str(config.hevc_quality), "--audio-bitrate", config.audio_bitrate,
-    ]
+    cmd = [str(binary), "--output", str(video_path), "--display", str(display)]
+    if config.enabled:
+        cmd.extend(["--width", str(config.max_width), "--fps", str(config.fps),
+                    "--quality", str(config.hevc_quality), "--audio-bitrate", config.audio_bitrate])
+    else:
+        cmd.extend(["--codec", "h264", "--width", "0", "--fps", "30", "--audio-bitrate", "160k"])
     if not with_mic:
         cmd.append("--no-mic")
     if show_clicks:
@@ -653,21 +694,40 @@ class CaptureTiming(NamedTuple):
     mic_dur: float = 0.0
     sys_offset: float = 0.0  # first system audio PTS minus first video PTS
     video_offset: float = 0.0  # first video PTS relative to the MOV start
+    process_exited_early: bool = False
 
     @property
     def drift_ratio(self) -> float | None:
         ref = self.sys_a_dur or self.video_dur
-        return self.mic_dur / ref if ref and self.mic_dur else None
+        if not (0 < ref < math.inf and 0 < self.mic_dur < math.inf):
+            return None
+        return self.mic_dur / ref
+
+    @property
+    def mic_sync(self) -> tuple[int, str]:
+        """Signed correction in ms and reason; only a shared stop makes end alignment valid."""
+        if self.process_exited_early:
+            return 0, "process_exited_early"
+        ratio = self.drift_ratio
+        if ratio is None:
+            return 0, "missing_duration"
+        ref = self.sys_a_dur or self.video_dur
+        end = ref + self.sys_offset if self.sys_a_dur else ref
+        lead = self.mic_dur - end
+        # A normal 1s startup delay looks like 10% drift on a 10s recording.
+        # Bound the actual shift on every clip, but only trust the ratio on long ones.
+        if abs(lead) > 3.0 + 1e-9 or (ref >= 120 and abs(1 - ratio) > 0.015 + 1e-9):
+            return 0, "abnormal_drift"
+        if abs(lead) <= 0.050 + 1e-9:
+            return 0, "deadband"
+        lead_ms = round(lead * 1000)
+        if lead_ms > 0 and self.mic_dur - lead_ms / 1000 < 0.250 - 1e-9:
+            return 0, "insufficient_remaining_mic"
+        return lead_ms, "trim" if lead_ms > 0 else "delay"
 
     @property
     def mic_lead_ms(self) -> int:
-        ratio = self.drift_ratio
-        if ratio is None or not 0.985 <= ratio <= 1.015:
-            # Packet loss changes the clock rate. A static shift would break the entire clip.
-            return 0
-        # Both recorders were interrupted together. Locate that common end on the video clock.
-        end = self.sys_offset + self.sys_a_dur if self.sys_a_dur else self.video_dur
-        return round((self.mic_dur - end) * 1000)
+        return self.mic_sync[0]
 
 
 def _audio_shift(offset_ms: int) -> str:
@@ -696,6 +756,8 @@ def build_audio_mux_cmd(
         [
             "-vf",
             cfg.video_filter,
+            "-fps_mode",
+            "cfr",
             "-c:v",
             "hevc_videotoolbox",
             "-q:v",
@@ -775,6 +837,8 @@ def build_video_compress_cmd(
         "0:a?",
         "-vf",
         cfg.video_filter,
+        "-fps_mode",
+        "cfr",
         "-c:v",
         "hevc_videotoolbox",
         "-q:v",
@@ -1296,6 +1360,7 @@ class MacAudioVideoRecorder:
         self.audio_mode: str = "none"
         self.video_compressed: bool = False
         self.raw_video_bytes: int = 0
+        self.mic_lead_ms: int | None = None
 
     @property
     def pid(self) -> int | None:
@@ -1333,10 +1398,9 @@ class MacAudioVideoRecorder:
         for path in (self.video_path, self.mic_wav_path):
             if os.path.lexists(path):
                 raise FileExistsError(f"refusing to overwrite {path}")
-        if self.compression_config.enabled:
-            binary = native_capture_binary()
-            if binary and self._start_native(binary):
-                return
+        binary = native_capture_binary()
+        if binary and self._start_native(binary):
+            return
 
         # Start external mic capture first so AVFoundation initializes before video begins.
         if self.use_external_mic and self.ffmpeg_bin:
@@ -1390,6 +1454,7 @@ class MacAudioVideoRecorder:
             "screencapture_rc": None if native else rc,
             "screencapture_stderr": "" if native else stderr,
             "mic_requested": self.with_mic,
+            "mic_lead_ms": self.mic_lead_ms,
             "with_mic": self.audio_mode.startswith("native_mic") if native else self.with_mic,
             **self.native_packets,
             "audio_mode": self.audio_mode,
@@ -1399,12 +1464,14 @@ class MacAudioVideoRecorder:
         }
 
     @staticmethod
-    def _interrupt(proc: subprocess.Popen[bytes] | None) -> None:
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.send_signal(signal.SIGINT)
-            except ProcessLookupError:
-                pass  # Exited between poll and signal; still collect stderr and status.
+    def _interrupt(proc: subprocess.Popen[bytes] | None) -> bool:
+        if proc is None or proc.poll() is not None:
+            return False
+        try:
+            proc.send_signal(signal.SIGINT)
+            return True
+        except ProcessLookupError:
+            return False  # Exited between poll and signal; still collect stderr and status.
 
     def _update_native_audio(self, stderr: str) -> None:
         # The final counters include devices connected after READY. Older helpers may
@@ -1437,24 +1504,26 @@ class MacAudioVideoRecorder:
 
     def stop(self) -> tuple[int | None, str, bool]:
         # End alignment assumes a shared stop instant, not a shared finalization time.
-        for proc in (self.rec_proc, self.mic_proc):
-            self._interrupt(proc)
+        rec_exited_early = self.rec_proc is not None and not self._interrupt(self.rec_proc)
+        mic_exited_early = self.mic_proc is not None and not self._interrupt(self.mic_proc)
         rec_rc, err_text = self._wait_proc(self.rec_proc, timeout=12)
         if self.backend == "skydive-capture":
             self._update_native_audio(err_text)
-            # READY commits this session to the helper, even if finalization fails.
-            # The helper writes the final HEVC/AAC MOV directly; there is no raw intermediate.
+            self.mic_lead_ms = 0 if self.audio_mode.startswith("native_mic") else None
+            # Both native codecs write a final MOV directly, without a second mux.
             try:
-                self.video_compressed = rec_rc == 0 and self.video_path.stat().st_size > 0
+                written = rec_rc == 0 and self.video_path.stat().st_size > 0
             except OSError:
-                self.video_compressed = False
-            return rec_rc, err_text, self.video_compressed and self.audio_mode != "none"
+                written = False
+            self.video_compressed = written and self.compression_config.enabled
+            return rec_rc, err_text, written and self.audio_mode != "none"
 
         _mic_rc, mic_err = self._wait_proc(self.mic_proc, timeout=6)
         if mic_err:
             log(f"ffmpeg mic stderr: {mic_err}")
 
         self.video_compressed = False
+        self.mic_lead_ms = None
         try:
             self.raw_video_bytes = (
                 self.video_path.stat().st_size if self.video_path.exists() else 0
@@ -1479,11 +1548,15 @@ class MacAudioVideoRecorder:
             and has_valid_mic
         ):
             timing = probe_capture_timing(self.video_path, self.mic_wav_path, self.ffprobe_bin)
+            if rec_exited_early or mic_exited_early:
+                timing = timing._replace(process_exited_early=True)
+            self.mic_lead_ms, sync_reason = timing.mic_sync
             has_sys = timing.has_system_audio
             log(
                 f"audio sync video_dur={timing.video_dur:.6f} sys_a_dur={timing.sys_a_dur:.6f} "
                 f"sys_offset={timing.sys_offset:.6f} mic_dur={timing.mic_dur:.6f} "
-                f"drift_ratio={timing.drift_ratio} mic_lead_ms={timing.mic_lead_ms}"
+                f"drift_ratio={timing.drift_ratio} mic_lead_ms={self.mic_lead_ms} "
+                f"action={sync_reason} rec_exited_early={rec_exited_early} mic_exited_early={mic_exited_early}"
             )
             self.audio_mode = "ffmpeg_mic+system_audio" if has_sys else "ffmpeg_mic_only"
             muxed_path = self.bundle_dir / ".recording.muxed.mov"
@@ -1515,7 +1588,6 @@ class MacAudioVideoRecorder:
                 if ok:
                     mux_ok = True
                     self.video_compressed = True
-                    _unlink_quiet(self.mic_wav_path)
                 else:
                     log(
                         f"WARN HEVC audio mux failed ({err}); falling back to -c:v copy"
@@ -1524,7 +1596,6 @@ class MacAudioVideoRecorder:
                     if fb_ok:
                         mux_ok = True
                         self.video_compressed = False
-                        _unlink_quiet(self.mic_wav_path)
                     else:
                         log(
                             f"WARN fallback -c:v copy audio mux failed ({fb_err}); "
@@ -1535,13 +1606,16 @@ class MacAudioVideoRecorder:
                 if ok:
                     mux_ok = True
                     self.video_compressed = False
-                    _unlink_quiet(self.mic_wav_path)
                 else:
                     log(
                         f"WARN audio mux failed ({err}); keeping original video and .mic.wav"
                     )
+            if sync_reason == "abnormal_drift":
+                log(f"WARN abnormal A/V drift; keeping {self.mic_wav_path} for diagnosis")
+            elif mux_ok:
+                _unlink_quiet(self.mic_wav_path)
         else:
-            if self.mic_wav_path.exists():
+            if not has_valid_mic and self.mic_wav_path.exists():
                 # Mic file was empty/tiny (e.g. failed startup); clean up temp artifact.
                 _unlink_quiet(self.mic_wav_path)
 

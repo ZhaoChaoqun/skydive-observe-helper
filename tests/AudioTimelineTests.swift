@@ -14,7 +14,8 @@ struct AudioTimelineTests {
             try testSharedEpochAndOverlap()
             try testLongStreamWithMissingPackets()
             try testFormatChangeAndAACInput()
-            print("AudioTimeline: 3 passed")
+            try testLimiterPreservesQuietAudioAndSmoothsLoudPeaks()
+            print("AudioTimeline: 4 passed")
         } catch {
             print(error)
             exit(1)
@@ -29,13 +30,27 @@ struct AudioTimelineTests {
         mix.mix([0.9, 0.5], track: .microphone, at: 3)
         mix.mix([1, 1], track: .system, at: 4)
         let rendered = mix.take(7)
-        let expected: [Float] = [0.195, 0.1, 0.4, 0.3, 1, 0.65, 0]
+        let expected: [Float] = [0.195, 0.1, 0.4, 0.3, 0.9495055, 0.65, 0]
         for (actual, wanted) in zip(rendered, expected) { try check(abs(actual - wanted) < 0.0001) }
         // A late packet cannot overwrite committed audio or wrap into future seconds.
         mix.mix([1, 1, 1], track: .microphone, at: 0)
         try check(mix.firstPTS == [0, 1] && mix.overlap == 1 && mix.late == 3)
         try check(mix.outsideWindow == 0)
         try check(mix.take(144_001).allSatisfy { $0 == 0 })
+    }
+
+    static func testLimiterPreservesQuietAudioAndSmoothsLoudPeaks() throws {
+        var mix = AudioTimeline()
+        let values: [Float] = [0.1, 0.84, 0.85, 0.851, 0.95, 1.0, 1.6]
+        mix.mix(values + values.map { -$0 }, track: .microphone, at: 0)
+        let audio = mix.take(values.count * 2)
+        try check(audio.prefix(3) == values.prefix(3))
+        try check(abs(audio[3] - 0.851) < 0.00001)
+        for i in values.indices {
+            try check(audio[i] == -audio[i + values.count])
+            try check(audio[i] <= 0.951)
+            if i > 0 { try check(audio[i] > audio[i - 1]) }
+        }
     }
 
     static func testLongStreamWithMissingPackets() throws {

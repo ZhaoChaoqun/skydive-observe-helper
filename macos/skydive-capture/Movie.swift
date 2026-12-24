@@ -12,6 +12,7 @@ final class Movie {
     private let fps: Int
     private var frames: [(index: Int, image: CVPixelBuffer)] = []
     private var nextFrame = 0
+    private var framesWritten = 0
     private var mixer = AudioTimeline()
     private let converters = [PCMConverter(), PCMConverter()]
     private var early: [(AudioTimeline.Track, CMTime, [Float])] = []
@@ -19,7 +20,7 @@ final class Movie {
     private var packetCounts = [0, 0]
     private var epoch: CMTime?
     private var finalFrameCount: Int?
-    var ready: Bool { nextFrame > 0 }
+    var ready: Bool { framesWritten > 0 }
 
     init(_ options: Options, width: Int, height: Int) throws {
         fps = options.fps
@@ -30,9 +31,10 @@ final class Movie {
         writer.initialMovieFragmentInterval = CMTime(value: 2, timescale: 1)
         // AVVideoQualityKey is for still images. Scale a real-time bitrate
         // budget with resolution, cadence and the existing 1...100 setting.
-        let bits = Double(width * height * fps) * Double(options.quality) / 450
+        let bitsPerPixel = options.codec == .h264 ? 0.18 : Double(options.quality) / 450
+        let bits = Double(width * height * fps) * bitsPerPixel
         let settings: [String: Any] = [
-            AVVideoCodecKey: AVVideoCodecType.hevc,
+            AVVideoCodecKey: options.codec,
             AVVideoWidthKey: width, AVVideoHeightKey: height,
             AVVideoEncoderSpecificationKey: [
                 kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true
@@ -45,13 +47,13 @@ final class Movie {
             ]
         ]
         guard writer.canApply(outputSettings: settings, forMediaType: .video) else {
-            throw CaptureError("HEVC hardware settings unavailable")
+            throw CaptureError("Hardware settings unavailable for \(options.codec.rawValue)")
         }
         video = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
         video.expectsMediaDataInRealTime = true
         video.mediaTimeScale = 60_000
         pixels = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: video, sourcePixelBufferAttributes: nil)
-        guard writer.canAdd(video) else { throw CaptureError("Cannot attach HEVC encoder") }
+        guard writer.canAdd(video) else { throw CaptureError("Cannot attach video encoder") }
         writer.add(video)
         if options.audio {
             let aac: [String: Any] = [
@@ -140,6 +142,14 @@ final class Movie {
         finalFrameCount = max(nextFrame, Int(ceil((now - epoch).seconds * Double(fps))))
     }
 
+    /// Don't extend a partial movie to the wall time of a failed encoder.
+    /// Let the writer end at the last accepted samples and keep any fragments.
+    func sealPartial() {
+        guard writer.status == .writing else { return }
+        video.markAsFinished()
+        audio?.markAsFinished()
+    }
+
     /// Clock ticks only release due samples. The frame index is derived from
     /// source timestamps; a static desktop holds its last image. Allow a
     /// one-second reorder window for Bluetooth and cold encoder startup.
@@ -150,18 +160,28 @@ final class Movie {
         guard let epoch else { return false }
         let elapsed = max(0, (now - epoch).seconds)
         let count = finalFrameCount ?? max(1, Int(elapsed * Double(fps)))
-        guard count - nextFrame <= fps * 3 else { throw CaptureError("Video encoder stalled") }
+        let seconds = finalFrameCount.map { videoTime($0).seconds } ?? max(0, elapsed - 1)
+        let end = Int((seconds * Double(AudioTimeline.rate)).rounded())
+        // Don't synthesize hours of duplicate frames or silence after sleep.
+        // A short stall can be bridged on the same timeline; a long one
+        // takes the partial-finalization path rather than deleting the MOV.
+        guard count - nextFrame <= fps * 12,
+              audio == nil || end - mixer.cursor <= AudioTimeline.rate * 12 else {
+            throw CaptureError("Capture clock or encoder stalled for more than 12 seconds")
+        }
+        if ready, count - nextFrame > fps * 3, video.isReadyForMoreMediaData {
+            report("Video stalled; holding last frame for \(count - nextFrame - 1) ticks")
+            nextFrame = count - 1
+        }
         while nextFrame < count, video.isReadyForMoreMediaData, !frames.isEmpty {
             while frames.count > 1, frames[1].index <= nextFrame { frames.removeFirst() }
             guard pixels.append(frames[0].image, withPresentationTime: videoTime(nextFrame)) else {
                 throw writer.error ?? CaptureError("Video append failed")
             }
             nextFrame += 1
+            framesWritten += 1
         }
-        let seconds = finalFrameCount.map { videoTime($0).seconds } ?? max(0, elapsed - 1)
-        let end = Int((seconds * Double(AudioTimeline.rate)).rounded())
         if let audio {
-            guard end - mixer.cursor < AudioTimeline.rate * 3 else { throw CaptureError("AAC encoder stalled") }
             while mixer.cursor < end, audio.isReadyForMoreMediaData {
                 let n = min(1024, end - mixer.cursor)
                 if n < 1024 && finalFrameCount == nil { break }
@@ -176,7 +196,7 @@ final class Movie {
         writer.endSession(atSourceTime: videoTime(total))
         video.markAsFinished()
         audio?.markAsFinished()
-        report("frames=\(total) audio_samples=\(mixer.cursor) system_packets=\(packetCounts[0]) mic_packets=\(packetCounts[1]) "
+        report("frames=\(framesWritten) held_ticks=\(total - framesWritten) audio_samples=\(mixer.cursor) system_packets=\(packetCounts[0]) mic_packets=\(packetCounts[1]) "
             + "system_peak=\(mixer.peak[0]) mic_peak=\(mixer.peak[1]) "
             + "system_start_sample=\(mixer.firstPTS[0] ?? -1) mic_start_sample=\(mixer.firstPTS[1] ?? -1) "
             + "late_samples=\(mixer.late) overlap_samples=\(mixer.overlap) overflow_samples=\(mixer.outsideWindow) "
