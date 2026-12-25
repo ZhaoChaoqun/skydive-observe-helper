@@ -49,8 +49,11 @@ def clocks(events):
     times = []
     for e in events:
         elapsed = number(e.get("elapsed_ms"))
-        if name(e) == "turn.end" and "seq" not in e:
-            elapsed = None  # Older logs use this field for *turn duration*.
+        kind = name(e)
+        # Legacy durations (including skipped warmups) are not session clocks.
+        if ((kind == "turn.end" and "seq" not in e)
+                or (kind.endswith(".kv_warmup_done") and elapsed == 0)):
+            elapsed = None
         clocks = (("mono", number(e.get("mono_ns")), 1_000_000),
                   ("elapsed", elapsed, 1), ("wall", timestamp(e.get("ts")), 1))
         at = None
@@ -59,7 +62,7 @@ def clocks(events):
                 start, offset = bases[key]
                 at = round((value - start) / scale + offset, 4)
                 break
-        if not times and any(v is not None for _, v, _ in clocks):
+        if not bases and any(v is not None for _, v, _ in clocks):
             at = 0
         for key, value, _ in clocks:
             if value is not None:
@@ -79,6 +82,7 @@ VOICE = {
     "voice.speech_started": "开口", "voice.speech_stopped": "最后发声",
     "voice.speech_ended": "最后发声", "vad.utterance_metrics": "VAD",
     "smart_turn.probe": "Smart-Turn", "voice.partial_shadow_eval": "ASR 评估",
+    "voice.unacted_coalesced": "合并未执行语音",
     "speculative.start": "投机启动", "speculative.started": "投机启动",
     "speculative.outcome": "投机", "speculative.skipped": "跳过投机",
     "voice.prefetch_frame": "预取画面", "asr.start": "ASR 启动",
@@ -141,7 +145,7 @@ def partition(events, times):
             explicit = next((owners[u] for u in utterances(e) if u in owners), None)
             if explicit is not None:
                 t = explicit
-            elif upcoming[i] == original + 1 and not (
+            elif upcoming[i] is not None and upcoming[i] > original and not (
                 k == "speculative.outcome" and e.get("hit") is True
                 and original in starts and original not in closed
             ):
@@ -188,6 +192,8 @@ def voice_lane(turn, events, times, inferred):
             detail = str(e.get("reason") or e.get("text") or "")
             if label == "最后发声":
                 turn.update(speech_end_ms=at, speech_end_estimated=False)
+            elif k == "voice.unacted_coalesced" and "fragment_count" in e:
+                detail = f"{e['fragment_count']} 段"
             elif k == "smart_turn.probe":
                 probability = number(e.get("prob", e.get("smart_turn_prob")))
                 detail = str(e.get("decision", ""))

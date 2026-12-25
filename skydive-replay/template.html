@@ -256,6 +256,21 @@ function seek(at) {
 }
 video.onloadedmetadata = () => { if (valid(pending)) video.currentTime = pending; };
 
+// A bottom strip extends the image without rescaling the main display.
+// A resized screenshot instead uses the model's coordinate space.
+function frameGeometry(frame, point) {
+  const w = frame.width, h = frame.height;
+  const strip = frame.picture_w === w && frame.picture_h > 0 && frame.picture_h < h;
+  const resized = frame.picture_w > 0 && frame.picture_w !== w;
+  const coordW = resized ? frame.picture_w : w;
+  const coordH = resized && frame.picture_h > 0 ? frame.picture_h : h;
+  return {
+    split: strip ? frame.picture_h / h * 100 : null,
+    left: point && coordW > 0 ? point.x / coordW * 100 : null,
+    top: point && coordH > 0 ? point.y / coordH * 100 : null
+  };
+}
+
 function frameView(frame, point, zoom) {
   const fig = el("figure");
   const caption = el("figcaption", "", frame?.binding || "未记录截图");
@@ -273,16 +288,17 @@ function frameView(frame, point, zoom) {
     if (h > 0 && w > 0) { image.height = h; image.width = w; }
     image.src = src;
     box.append(image);
-    if (frame.picture_h > 0 && frame.picture_h < h) {
+    const position = frameGeometry(frame, point);
+    if (valid(position.split)) {
       const split = el("span", "split");
-      split.style.top = frame.picture_h/h*100 + "%";
+      split.style.top = position.split + "%";
       box.append(split);
       caption.append(" · 多屏分隔 y=" + frame.picture_h);
     }
-    if (point && w > 0 && h > 0) {
+    if (valid(position.left) && valid(position.top)) {
       const mark = el("span", "target");
-      mark.style.left = point.x/w*100 + "%";
-      mark.style.top = point.y/h*100 + "%";
+      mark.style.left = position.left + "%";
+      mark.style.top = position.top + "%";
       box.append(mark);
       caption.append(" · ⌖ " + point.x + ", " + point.y);
     }

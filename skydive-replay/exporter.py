@@ -12,10 +12,12 @@ from urllib.parse import quote
 from reducer import reduce_events
 
 
-# Match native paths, file: URLs and paths inside JSON-encoded argument strings.
+# A JSON string can contain both escaped slashes (\/) and Windows separators.
+# Consume the file: scheme before matching either form of the path.
 _HOME = re.compile(
-    r"(?i)(?<![\\/])(?:file://)?(?:[a-z]:)?[\\/]+(?:users|home)[\\/]+[^\\/\r\n\"<>|:]+"
+    r"(?i)(?<![\\/])(?:file:(?:\\*/){2,3})?(?:[a-z]:)?[\\/]+(?:users|home)[\\/]+[^\\/\r\n\"<>|:]+"
 )
+_DAILY = re.compile(r"events-(\d{8})\.jsonl")
 _ESCAPE = str.maketrans({c: "\\u%04x" % ord(c) for c in "<>&\u2028\u2029"})
 _MIME = {".jpeg": "image/jpeg", ".jpg": "image/jpeg", ".png": "image/png"}
 
@@ -69,20 +71,21 @@ def _select(source, sid):
     raise ValueError("no events for requested SID" if sid is not None else "no replayable events")
 
 
-def _frames(path, sid, mixed):
-    # Do not search a shared frames/ folder for a mixed log: step filenames
-    # repeat between sessions and even explicit names can be ambiguous.
-    daily = re.fullmatch(r"events-(\d{8})\.jsonl", path.name)
+def _frames(path, sid, daily, allow_local_media):
+    local = path.parent / "frames"
     folders = []
     if re.fullmatch(r"[\w-]+", sid):
         if daily:
             folders.append(path.parent / f"frames-{daily[1]}-{sid}")
         else:
+            # A restarted app can reuse the same turn/step names in one video.
+            if not local.is_symlink():
+                folders.append(local / sid)
             matched = list(path.parent.glob(f"frames-????????-{sid}"))
             if len(matched) == 1:
                 folders.extend(matched)
-    if not mixed:
-        folders.append(path.parent / "frames")
+    if allow_local_media:
+        folders.append(local)
     for folder in folders:
         if folder.is_dir() and not folder.is_symlink():
             return {p.name: p for p in folder.iterdir() if p.suffix.lower() in _MIME
@@ -196,10 +199,14 @@ def generate(source, out=None, sid=None, portable=False):
     report = report.parent.resolve() / report.name
     if report.suffix.lower() not in (".html", ".htm"):
         raise ValueError("output must be an HTML file")
-    frames = _frames(path, selected, mixed)
+    # A bundle owns its recording across app restarts. In a shared daily
+    # directory only SID-qualified media can be associated unambiguously.
+    daily = _DAILY.fullmatch(path.name)
+    allow_local_media = not (daily and mixed)
+    frames = _frames(path, selected, daily, allow_local_media)
     data = reduce_events(events, _sanitize(selected), sorted(frames))
     _attach_frames(data, frames, report, portable)
-    if not portable and not mixed:
+    if not portable and allow_local_media:
         for name in ("recording.mov", "recording.mp4"):
             video = path.parent / name
             if video.is_file() and not video.is_symlink():

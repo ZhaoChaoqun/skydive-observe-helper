@@ -3,6 +3,7 @@ import base64
 import json
 from pathlib import Path
 import runpy
+import shutil
 import struct
 import subprocess
 import sys
@@ -122,6 +123,40 @@ class ReplayTests(unittest.TestCase):
         self.assertTrue({"◇推断", "≈推算"} <= {v["evidence"] for v in second["voice"]})
         self.assertTrue({8, 9, 10} <= {row["event"] for row in data["lifecycle"]})
 
+    def test_coalesced_speech_follows_the_next_voice_turn_across_numbering_gaps(self):
+        data = self.replay([
+            event("turn.start", 5, source="voice"),
+            event("vad.utterance_metrics", 5, duration_ms=300),
+            event("turn.end", 5, status="interrupted"),
+            event("voice.unacted_coalesced", 5, fragment_count=2),
+            event("turn.start", 9, source="voice"),
+        ])
+        earlier, later = data["turns"]
+        self.assertTrue({1, 3}.isdisjoint(earlier["events"]))
+        self.assertTrue({1, 3} <= {p["event"] for p in later["voice"] if p["evidence"] == "◇推断"})
+        self.assertIn("2", next(p["detail"] for p in later["voice"] if p["event"] == 3))
+        self.assertEqual(data["events"][3]["turn"], 5)
+
+    def test_pending_speech_cannot_cross_a_session_or_text_turn(self):
+        for barrier in ([event("voice_session_stopped"), event("voice_session_started")],
+                        [event("turn.start", 2, source="text")]):
+            with self.subTest(barrier=barrier[0]["name"]):
+                data = self.replay([
+                    event("turn.start", source="voice"), event("turn.end", status="interrupted"),
+                    event("voice.unacted_coalesced"), *barrier,
+                    event("turn.start", 3, source="voice"),
+                ])
+                self.assertFalse(any(2 in t["events"] for t in data["turns"][1:]))
+                self.assertIn(2, {p["event"] for p in data["lifecycle"]})
+
+    def test_warmup_duration_is_not_a_legacy_session_clock(self):
+        data = self.replay([
+            event("session.start", ts="2026-01-01T00:00:00Z"),
+            event("legacy.kv_warmup_done", ts="2026-01-01T00:00:01Z", elapsed_ms=0),
+            event("legacy.kv_warmup_done", ts="2026-01-01T00:00:03Z", elapsed_ms=0),
+        ])
+        self.assertEqual([p["at_ms"] for p in data["lifecycle"]], [0, 1000, 3000])
+
     def test_identical_continuations_keep_their_own_frames_and_streaming_actions(self):
         frames = self.bundle / "frames"
         frames.mkdir()
@@ -233,15 +268,20 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(data["events"][2]["raw"], wire)
 
     def test_redacts_private_path_prefixes_in_raw_and_formatted_errors(self):
-        self.replay([
+        data = self.replay([
             event("turn.start"), ws("turn.input"),
             action("click", ok=False, error="Bad /Users/example-user/report.txt",
+                   summary=r'{"error":"Could not open \/Users\/example-user\/nested.txt",'
+                           r'"url":"file:\/\/\/Users\/example-user\/note.txt"}',
                    args=json.dumps({"path": r"C:\Users\example-user\other.txt"})),
         ])
         page = self.report.read_text(encoding="utf-8")
         self.assertNotIn("example-user", page)
         self.assertIn("report.txt", page)
         self.assertIn("other.txt", page)
+        summary = json.loads(data["events"][2]["summary"])
+        self.assertIn("nested.txt", summary["error"])
+        self.assertEqual(summary["url"], "~/note.txt")
 
     def test_daily_log_sid_selection_never_mixes_sessions_or_overwrites_on_failure(self):
         source = self.bundle / "events-20260101.jsonl"
@@ -269,6 +309,46 @@ class ReplayTests(unittest.TestCase):
         self.assertNotEqual(subprocess.run(cmd + ["--sid", "missing"], capture_output=True).returncode, 0)
         self.assertEqual(self.report.read_bytes(), old)
         self.assertFalse(list(self.bundle.glob("*.tmp")))
+
+    def test_mixed_logs_link_unscoped_media_only_in_recording_bundles(self):
+        (self.bundle / "frames").mkdir()
+        (self.bundle / "frames" / "input.png").write_bytes(png())
+        (self.bundle / "recording.mov").write_bytes(b"video")
+        data = self.replay([
+            event("turn.start"), ws("turn.input", screenshot="input.png"), ws("response.done"),
+            event("turn.start", sid="other"),
+        ], "--sid", "demo")
+        self.assertEqual({e["sid"] for e in data["events"]}, {"demo"})
+        self.assertEqual(data["video"], "recording.mov")
+        self.assertEqual(data["turns"][0]["rounds"][0]["frame"]["src"], "frames/input.png")
+
+        # The same events in a daily log cannot claim loose files as their own.
+        source = self.events.rename(self.bundle / "events-20260101.jsonl")
+        subprocess.run([sys.executable, CLI, source, "--sid", "demo"], capture_output=True, check=True)
+        data = island(self.report)
+        self.assertFalse(data.get("video"))
+        self.assertFalse(data["turns"][0]["rounds"][0]["frame"].get("src"))
+
+    @unittest.skipUnless(shutil.which("node"), "JavaScript runtime needed for viewer geometry")
+    def test_resized_frame_and_multi_display_strip_use_different_coordinate_spaces(self):
+        template = (ROOT / "skydive-replay" / "template.html").read_text(encoding="utf-8")
+        start = template.index("function frameGeometry(")
+        geometry = template[start:template.index("\n}", start) + 2]
+        script = geometry + """
+        const point = {x: 528, y: 297};
+        const model = {picture_w: 1056, picture_h: 594};
+        console.log(JSON.stringify([
+          frameGeometry({...model, width: 2112, height: 1188}, point),
+          frameGeometry({...model, width: 1056, height: 714}, point),
+          frameGeometry({width: 1056, height: 594}, point)
+        ]));
+        """
+        scaled, strip, legacy = json.loads(subprocess.check_output(["node", "-e", script]))
+        self.assertEqual(scaled, {"split": None, "left": 50, "top": 50})
+        self.assertEqual(legacy, scaled)
+        self.assertAlmostEqual(strip["split"], 594 / 714 * 100)
+        self.assertAlmostEqual(strip["top"], 297 / 714 * 100)
+        self.assertEqual(strip["left"], 50)
 
     def test_portable_frame_dimensions_and_optional_video(self):
         frames = self.bundle / "frames"
@@ -313,24 +393,40 @@ class ReplayTests(unittest.TestCase):
             self.assertEqual(first["groups"][0]["kind"], "error")
             self.assertEqual(second["wire"], "press left")
 
-    def test_recorder_stop_exports_and_export_failure_preserves_archive(self):
+    def recording_session(self):
         recorder = runpy.run_path(str(ROOT / "bin" / "skydive-auto-record"))
+        session = recorder["CopilotRecordingSession"](
+            sid="demo", out_root=self.bundle, telemetry_dir=self.bundle / "telemetry",
+            display=1, with_mic=False, show_clicks=False, notify_enabled=False, trigger_source="test",
+        )
+        row = event("turn.start", prompt="Start now")
+        session.record_event(json.dumps(row), row)
+        session.recorder.stop = mock.Mock(return_value=(0, "", False))
+        return session
 
-        def session():
-            s = recorder["CopilotRecordingSession"](
-                sid="demo", out_root=self.bundle, telemetry_dir=self.bundle / "telemetry",
-                display=1, with_mic=False, show_clicks=False, notify_enabled=False, trigger_source="test",
-            )
-            row = event("turn.start", prompt="Start now")
-            s.record_event(json.dumps(row), row)
-            s.recorder.stop = mock.Mock(return_value=(0, "", False))
-            return s
+    def test_mixed_recorder_keeps_same_named_frames_separate(self):
+        session = self.recording_session()
+        session.video_path.write_bytes(b"video")
+        for sid in ("demo", "other"):
+            folder = session.telemetry_dir / f"frames-20260101-{sid}"
+            folder.mkdir(parents=True)
+            (folder / "input.jpg").write_bytes(sid.encode())
+            for row in [ws("turn.input", sid=sid, screenshot="input.jpg"), ws("response.done", sid=sid)]:
+                session.record_event(json.dumps(row), row)
+        session.stop("test")
+        data = island(session.bundle_dir / "replay.html")
+        for sid in ("demo", "other"):
+            self.assertEqual((session.frames_dir / sid / "input.jpg").read_bytes(), sid.encode())
+        self.assertEqual({e["sid"] for e in data["events"]}, {"demo"})
+        self.assertEqual(data["video"], "recording.mov")
+        self.assertEqual(data["turns"][0]["rounds"][0]["frame"]["src"], "frames/demo/input.jpg")
 
-        success = session()
+    def test_recorder_stop_exports_and_export_failure_preserves_archive(self):
+        success = self.recording_session()
         success.stop("test")
         data = island(success.bundle_dir / "replay.html")
         self.assertEqual(data["turns"][0]["text"], "Start now")
-        failed = session()
+        failed = self.recording_session()
         with mock.patch.object(subprocess, "run", side_effect=OSError("export unavailable")):
             failed.stop("test")
         self.assertTrue(failed.md_path.exists())
