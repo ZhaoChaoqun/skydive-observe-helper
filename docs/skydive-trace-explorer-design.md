@@ -1,3 +1,5 @@
+> 🌐 Language: [English](./skydive-trace-explorer-design.en.md) | [简体中文](./skydive-trace-explorer-design.md)
+
 # Skydive Trace Explorer 可视化诊断平台设计与 Copilot 遥测深度体检
 
 > **核验基线**：`ZhaoChaoqun/skydive-observe-helper` @ `origin/main` (`24db85d`)  

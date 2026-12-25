@@ -94,6 +94,16 @@ python3 skydive-trace/skydive_trace.py serve --name test-run
 # Open http://127.0.0.1:8765
 ```
 
+> 📖 Full bilingual Viewer & Replay guide: [docs/viewers-guide.md](docs/viewers-guide.md) | [简体中文](docs/viewers-guide.zh-CN.md)
+
+## Documentation (`docs/`)
+
+All architecture, audit, and usage docs are maintained in bilingual English / Simplified Chinese pairs:
+
+- **Viewers & Replay Usage Guide**: [English](docs/viewers-guide.md) | [简体中文](docs/viewers-guide.zh-CN.md)
+- **Observe Helper Audit & Next-Gen Signals**: [English](docs/observe-helper-audit-and-nextgen-signals.en.md) | [简体中文](docs/observe-helper-audit-and-nextgen-signals.md)
+- **Skydive Trace Explorer Design**: [English](docs/skydive-trace-explorer-design.en.md) | [简体中文](docs/skydive-trace-explorer-design.md)
+
 ### 5. Optional Wireshark Profile
 
 ```bash

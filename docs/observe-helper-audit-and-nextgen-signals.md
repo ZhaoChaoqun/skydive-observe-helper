@@ -1,3 +1,5 @@
+> 🌐 Language: [English](./observe-helper-audit-and-nextgen-signals.en.md) | [简体中文](./observe-helper-audit-and-nextgen-signals.md)
+
 # `skydive-observe-helper` 可观测性完备度审计与下一代 macOS 信号路线图
 
 > **核验基线**：`ZhaoChaoqun/skydive-observe-helper` @ `origin/main` (`12d0f4b`)  
