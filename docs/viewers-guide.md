@@ -85,6 +85,35 @@ python3 skydive_trace.py serve --no-record
 
 ## 2. Inspecting `Copilot Skydive` Auto-Recording Bundles (`skydive-auto-record`)
 
+**Open `replay.html` directly in a browser.** The macOS recorder generates it after
+writing the bundle summaries. If export fails, the recording is still saved.
+Use the same viewer for old bundles and macOS or Windows JSONL files:
+
+```bash
+# Python 3.9+, standard library only. After make install, omit bin/.
+bin/skydive-replay ./copilot-auto-example --open
+bin/skydive-replay ./events-20260101.jsonl --sid example --out example.html
+bin/skydive-replay ./copilot-auto-example --portable --out share.html
+bin/skydive-replay --all ~/Desktop/copilot-skydive-logs
+```
+
+The default output is `replay.html` beside the log. A daily file defaults to the
+last active SID; select a SID and a distinct output name to keep multiple reports.
+`--all` updates each `copilot-auto-*` bundle independently. Reports include the
+selected events, transcripts and Wire. Keep the linked frames and optional
+`recording.mov` or `recording.mp4` next to the report. Portable export embeds
+screenshots and omits video. When a relative URL would reveal a home directory,
+the exporter also embeds the image or omits the video.
+
+Search or filter the session, choose a user turn, then inspect each **LLM Round**
+separately. Switch the voice timeline between turn start and last speech.
+Expand a key sequence, stroke, Wire or event list for details. Click a screenshot
+for a larger view or compare it with the next frame. With the video drawer open,
+select a turn or round to seek. Older logs may lack exact capture or request
+times: **实测** means recorded, **≈推算** calculated, and **◇推断** inferred
+(including candidate frames). Without a video time anchor, seeking uses the
+first event as an approximate origin. A missing response does not hide a turn.
+
 For **Copilot Skydive**, the background daemon (`skydive-auto-record`) automatically captures synchronized native ScreenCaptureKit HEVC video + mixed system/mic AAC audio whenever a voice or desktop turn starts:
 
 ```bash
@@ -98,6 +127,7 @@ Each finished session is archived under:
 ~/Desktop/copilot-skydive-logs/copilot-auto-<sid>-<YYYYMMDD-HHMMSS>/
 ├── recording.mov        # Native ScreenCaptureKit HEVC + mixed mic/system AAC (0ms A/V drift)
 ├── events.jsonl         # Full raw telemetry timeline (VAD, Smart-Turn, wire DSL, tool calls, usage)
+├── replay.html          # Offline session, user turns and individual model rounds
 ├── frames/              # Exact JPEG screenshots sent to the model (t001-s000-input.jpg, ...)
 ├── summary.md           # Human-readable turn prompt & stats summary
 └── summary.meta.json    # Structured capture health metadata (backend, peaks, packet counts)

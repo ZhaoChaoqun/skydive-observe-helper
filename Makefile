@@ -31,6 +31,8 @@ smoke-capture: build-capture
 install: build-probes $(if $(NATIVE_CAPTURE),build-capture)
 	mkdir -p "$(LOCAL_BIN)"
 	ln -sf "$(REPO_DIR)/bin/skydive-auto-record" "$(LOCAL_BIN)/skydive-auto-record"
+	ln -sf "$(REPO_DIR)/bin/skydive-replay" "$(LOCAL_BIN)/skydive-replay"
+	@echo "Installed symlink: $(LOCAL_BIN)/skydive-replay -> $(REPO_DIR)/bin/skydive-replay"
 	@echo "Installed symlink: $(LOCAL_BIN)/skydive-auto-record -> $(REPO_DIR)/bin/skydive-auto-record"
 
 install-wireshark-profile:
@@ -39,6 +41,7 @@ install-wireshark-profile:
 	@echo "Installed Wireshark profile -> $(WIRESHARK_PROFILE_DIR)"
 
 test: $(if $(NATIVE_CAPTURE),test-capture)
+	python3 -m py_compile bin/skydive-replay skydive-replay/*.py
 	python3 -m py_compile bin/skydive-auto-record skydive-observe/*.py skydive-trace/skydive_trace.py tests/make_synthetic_pcap.py tests/test_auto_record.py
 	python3 -m unittest discover -s tests -p 'test_*.py'
 	bash -n skydive-observe/sd.sh

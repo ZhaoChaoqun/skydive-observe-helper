@@ -85,6 +85,29 @@ python3 skydive_trace.py serve --no-record
 
 ## 2. 查看 `Copilot Skydive` 自动录屏归档（`skydive-auto-record`）
 
+**双击 `replay.html` 即可离线查看。** macOS 录制器在写完归档摘要后自动生成回放，
+即使生成失败也会保留录屏。旧归档、macOS 和 Windows 的 JSONL 可以用同一工具生成：
+
+```bash
+# 仅需 Python 3.9+ 标准库。make install 后可省略 bin/ 前缀。
+bin/skydive-replay ./copilot-auto-example --open
+bin/skydive-replay ./events-20260101.jsonl --sid example --out example.html
+bin/skydive-replay ./copilot-auto-example --portable --out share.html
+bin/skydive-replay --all ~/Desktop/copilot-skydive-logs
+```
+
+默认输出到日志同目录的 `replay.html`。每日混合日志默认选择最后活跃的 SID；
+需要保留多份报告时，分别指定 SID 和输出名。`--all` 逐个更新 `copilot-auto-*` 归档。
+报告包含所选会话的事件、文本和 Wire。普通报告通过相对路径引用截图和可选的
+`recording.mov` 或 `recording.mp4`，移动时请保留目录结构。`--portable` 将截图嵌入
+单文件，不包含视频。若相对链接会暴露用户主目录，工具也会内嵌图片或省略视频。
+
+从会话目录搜索或筛选用户轮次，再逐个查看独立的 **LLM Round**。语音泳道可切换
+“触发 Turn”和“最后发声”两个时间零点。按键、笔画、原始 Wire 和事件列表均可展开。
+点击截图放大或对比后续画面；打开录屏抽屉后，点击轮次可跳转。**实测**是直接记录，
+**≈推算**是根据已有时间计算，**◇推断**表示按事件顺序或文件名关联的候选证据。
+没有视频时钟锚点时，以首条事件近似对齐。没有收到模型回复的用户轮次也会保留。
+
 针对 **Copilot Skydive**，后台守护进程 `skydive-auto-record` 会在每次语音或桌面任务启动时自动调用 macOS 原生 `ScreenCaptureKit` 录制音画 0 漂移的 HEVC + AAC 视频，并自动切片完整遥测：
 
 ```bash
@@ -98,6 +121,7 @@ skydive-auto-record stop       # 优雅结束录制并停止守护进程
 ~/Desktop/copilot-skydive-logs/copilot-auto-<sid>-<YYYYMMDD-HHMMSS>/
 ├── recording.mov        # 原生 ScreenCaptureKit HEVC + 麦克风/系统音混合 AAC（0ms 音画偏移）
 ├── events.jsonl         # 完整遥测事件流（VAD、Smart-Turn、原始 DSL、工具耗时、Token/缓存用量）
+├── replay.html          # 会话总览、用户轮次与每次模型决策的离线回放
 ├── frames/              # 每一轮实际发给模型的 JPEG 截图（t001-s000-input.jpg 等）
 ├── summary.md           # 人类可读的本轮提示词与统计摘要
 └── summary.meta.json    # 结构化录制健康元数据（后端、音频峰值、丢包统计等）
