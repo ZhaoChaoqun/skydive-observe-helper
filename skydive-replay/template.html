@@ -1,0 +1,582 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' file: data:; media-src 'self' file:; base-uri 'none'; form-action 'none'">
+<title>Skydive Replay</title>
+<style>
+:root {
+  color-scheme:dark; --bg:#0c1018; --panel:#141b27; --inset:#101623; --line:#2a3548;
+  --fg:#edf3fc; --muted:#a6b6ce; --aqua:#6be0d1; --sky:#8ac2ff; --gold:#f9ca79;
+  --red:#ffa0a1; --lilac:#cabbff; --mono:ui-monospace,Menlo,Consolas,monospace;
+}
+* { box-sizing:border-box; min-width:0 }
+body { margin:auto; max-width:1560px; background:var(--bg); color:var(--fg); font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif; font-variant-numeric:tabular-nums; overflow-wrap:anywhere }
+h1,h2,h3,p,figure,pre { margin:0 }
+h1 { font-size:20px; letter-spacing:-.5px }
+h2 { font-size:18px; line-height:1.5; white-space:pre-wrap }
+h3 { font-size:15px }
+a { text-decoration:none; color:inherit }
+button,input,select { color:inherit; background:var(--inset); border:1px solid var(--line); border-radius:8px; padding:6px 10px; font:inherit }
+button,a,summary,select { cursor:pointer }
+button:hover,a:hover,summary:hover { color:var(--aqua); border-color:var(--aqua) }
+button[aria-pressed=true],a[aria-current=true] { color:var(--aqua); border-color:#42877e; background:#183639 }
+:focus-visible { outline:2px solid var(--sky); outline-offset:3px }
+[hidden],.diagnostic .reading-only,body:not(.diagnostic) .diagnostic-only { display:none !important }
+header { padding:22px 28px 16px; border-bottom:1px solid var(--line) }
+.row { display:flex; align-items:center; gap:6px 12px; flex-wrap:wrap }
+.end { margin-left:auto }
+.meta,small,figcaption,summary { color:var(--muted); font-size:12px }
+.mono { font-family:var(--mono); font-size:12px }
+.aqua { color:var(--aqua) }
+.sky { color:var(--sky) }
+.gold { color:var(--gold) }
+.red { color:var(--red) }
+.lilac { color:var(--lilac) }
+.logo { display:flex; align-items:center; gap:3px; padding:6px 1px }
+.logo i { width:4px; height:14px; border-radius:8px; background:var(--aqua); transform:skew(-12deg) }
+.logo i:nth-child(2) { height:24px }
+.logo i:nth-child(3) { height:18px }
+.logo i:last-child { height:8px }
+#kpis { display:grid; grid-template-columns:repeat(6,1fr); gap:12px; margin:18px 0 0 }
+#kpis div { padding-left:14px; border-left:2px solid var(--line) }
+#kpis strong { display:block; font-size:clamp(16px,1.6vw,25px); line-height:1.3 }
+#kpis small { display:block }
+#layout { display:grid; grid-template-columns:clamp(244px,21vw,308px) 1fr; align-items:start; padding:0 28px 50px; gap:24px }
+aside { position:sticky; top:0; padding:18px 0; max-height:100vh; overflow:auto; scrollbar-width:thin }
+#search,video { width:100% }
+video { display:block; max-height:32vh; background:black; margin-block:7px }
+#filters { display:flex; gap:6px; flex-wrap:wrap; margin:10px 0; font-size:12px }
+#filters button { padding:4px 8px; border-radius:16px }
+nav { display:grid; gap:6px }
+nav a { display:block; padding:8px 10px; border-radius:9px; border:1px solid transparent }
+nav b { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-weight:550 }
+#count { display:block; padding:6px 0 }
+main { padding-top:12px }
+.lifecycle { display:flex; align-items:center; gap:10px; margin:5px 0; color:var(--muted); font-size:12px }
+.lifecycle::after { content:""; height:1px; flex:1; background:var(--line) }
+.turn,.round,dialog { border:1px solid var(--line); border-radius:14px; background:var(--panel); padding:16px }
+.turn { margin:10px 0 20px; scroll-margin-top:12px }
+.turn:target,.round:target,.match { border-color:var(--aqua) }
+.turn h2 { margin:7px 0 12px }
+.tag,.point,.jump { border-radius:6px; font-size:12px; background:#212e40; padding:3px 8px }
+.jump { font-family:var(--mono); color:var(--sky) }
+.lane { border-block:1px solid var(--line); margin:12px 0; padding:10px 0 }
+.lane select { padding:3px 5px; font-size:12px }
+.points { gap:5px; margin-top:7px }
+.point { border-left:2px solid var(--sky) }
+.point b { margin-left:7px; font-family:var(--mono); font-weight:500; color:var(--sky) }
+.point[title] { cursor:help }
+.point.approx { border-left-color:var(--gold) }
+.round { margin:10px 0 0 10px; background:var(--inset); padding:13px 15px; scroll-margin-top:12px; position:relative }
+.round::before { position:absolute; content:""; top:17px; left:-15px; width:8px; height:8px; background:var(--sky); border:3px solid var(--panel); border-radius:50% }
+.round .metrics { margin:6px 0 10px; color:var(--muted); font-size:12px }
+.metrics b { color:var(--fg); margin-left:4px }
+.round-body { display:grid; grid-template-columns:minmax(172px,30%) 1fr; gap:16px }
+.frame { display:block; position:relative; width:100%; padding:0; overflow:hidden; border-radius:7px; background:#080b12 }
+button.frame { cursor:zoom-in }
+.frame img { display:block; width:100%; height:auto }
+.split { position:absolute; width:100%; border-top:2px dashed var(--gold); left:0 }
+.target { position:absolute; width:17px; height:17px; border-radius:50%; border:2px solid #ffe04c; transform:translate(-50%,-50%); box-shadow:0 0 0 1px black,inset 0 0 0 1px black; pointer-events:none }
+.target::before,.target::after { content:""; position:absolute; left:50%; top:50%; background:#ffe04c; height:1px; width:27px; transform:translate(-50%,-50%); box-shadow:0 0 1px black }
+.target::after { transform:translate(-50%,-50%) rotate(90deg) }
+figcaption { margin:5px 0 }
+figure .row { gap:5px; font-size:12px }
+figure button { padding:3px 6px }
+dialog { max-width:96vw; max-height:94vh; color:inherit; width:1200px }
+dialog::backdrop { background:#03060ddd }
+#preview { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(400px,100%),1fr)); gap:14px; margin-top:10px }
+.quote,.visual { padding:6px 10px; border-left:2px solid var(--aqua); background:#152c32; white-space:pre-wrap; margin-bottom:6px }
+.visual { background:#27233d; border-color:var(--lilac) }
+.note { color:var(--gold); background:#352b1d; white-space:pre-wrap; padding:5px 9px; border-radius:5px; margin:5px 0 }
+.note.error { color:var(--red); background:#3b212a }
+details { margin-top:6px }
+summary { padding:3px 0 }
+details[open]>summary { color:var(--aqua) }
+.actions { display:flex; flex-wrap:wrap; gap:4px; margin:5px 0 }
+.actions details { margin:0; max-width:100% }
+.actions summary { padding:3px 7px; background:#1c2b3c; color:var(--fg); border-radius:5px }
+.actions details[open],.actions .note { width:100% }
+.steps,pre { background:#0a0e15; padding:9px; border-radius:6px; max-height:360px; overflow:auto; font:12px/1.7 var(--mono); white-space:pre-wrap; overflow-wrap:anywhere }
+.step { padding-block:3px; border-bottom:1px solid var(--line) }
+.step button { padding:0 5px }
+pre { tab-size:2 }
+
+.wire-line::before { content:attr(data-line); display:inline-block; width:3.4em; color:var(--muted); user-select:none }
+@media (max-width:1000px) {
+  #layout { gap:14px; padding-inline:14px }
+  header { padding-inline:14px }
+  .round-body { grid-template-columns:minmax(142px,30%) 1fr; gap:10px }
+  .turn,.round { padding:11px }
+}
+@media (max-width:800px) {
+  #layout { display:block }
+  aside { position:static; max-height:none; padding-bottom:0 }
+  nav { display:flex; overflow-x:auto }
+  nav a { flex:0 0 185px; background:var(--panel) }
+  #kpis { grid-template-columns:repeat(3,1fr) }
+  #kpis div { padding-left:8px }
+  .round { margin-left:0 }
+  .round::before { display:none }
+  .row { gap:6px }
+  .turn h2 { font-size:16px }
+  .points { align-items:stretch }
+}
+@media (max-width:560px) {
+  .round-body { display:block }
+  .round-body figure { margin:0 auto 8px; max-width:330px }
+  .round,.turn { padding:10px }
+  header,#layout { padding-inline:9px }
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="row">
+    <span aria-hidden="true" class="logo"><i></i><i></i><i></i><i></i></span>
+    <h1>Skydive Replay</h1>
+    <span class="mono meta" id="sid"></span>
+    <div class="row end" aria-label="显示模式">
+      <button id="read" aria-pressed="true">阅读</button>
+      <button id="diagnose" aria-pressed="false">诊断</button>
+    </div>
+  </div>
+  <div id="kpis"></div>
+</header>
+<div id="layout">
+  <aside>
+    <input id="search" type="search" aria-label="搜索会话" placeholder="搜索原话、回复、指令或事件…">
+    <div id="filters"></div>
+    <details id="media" hidden>
+      <summary>录屏 · 点击轮次定位</summary>
+      <video id="video" controls preload="metadata" playsinline></video>
+      <small id="media-clock"></small>
+    </details>
+    <small id="count" aria-live="polite"></small>
+    <nav id="toc" aria-label="用户轮次"></nav>
+    <div id="session-events"></div>
+  </aside>
+  <main id="story"><noscript>请启用 JavaScript 以在本地查看回放。</noscript></main>
+</div>
+<dialog id="lightbox" aria-label="截图详情">
+  <div class="row"><strong id="preview-title"></strong><button class="end" id="close">关闭 ×</button></div>
+  <div id="preview"></div>
+</dialog>
+<script type="application/json" id="skydive-replay-data">__SKYDIVE_DATA__</script>
+<script>
+"use strict";
+const data = JSON.parse(document.getElementById("skydive-replay-data").textContent);
+const byId = id => document.getElementById(id);
+const valid = Number.isFinite;
+const number = n => valid(n) ? n.toLocaleString("en-US") : "—";
+const ms = n => valid(n) ? number(Math.round(n * 100) / 100) + " ms" : "—";
+const seconds = n => valid(n) ? +(n / 1000).toFixed(3) + " s" : "—";
+const relative = (n, origin) => valid(n) && valid(origin) ? (n > origin ? "+" : "") + ms(n - origin) : "—";
+const ratio = n => valid(n) ? n.toFixed(1) + "%" : "—";
+const join = parts => parts.filter(Boolean).join(" · ");
+
+function el(tag, cls, text) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text != null) node.textContent = text;
+  return node;
+}
+
+function button(text, click) {
+  const b = el("button", "", text);
+  b.onclick = click;
+  return b;
+}
+
+function fold(label, render, cls = "") {
+  const d = el("details", cls);
+  d.append(el("summary", "", label));
+  // Raw events and large command lists stay out of the DOM until requested.
+  d.addEventListener("toggle", () => {
+    if (d.open && d.childElementCount === 1) d.append(render());
+  });
+  return d;
+}
+
+function raw(indices, label = "原始 JSONL 事件") {
+  return fold(label + " (" + indices.length + ")", () =>
+    el("pre", "", indices.map(i => JSON.stringify(data.events[i])).join("\n")));
+}
+
+function kv(label, value) {
+  const item = el("span", "", label);
+  item.append(el("b", "", value));
+  return item;
+}
+
+function median(values) {
+  values.sort((a,b) => a-b);
+  const m = Math.floor(values.length / 2);
+  return !values.length ? null : values.length % 2 ? values[m] : (values[m-1]+values[m])/2;
+}
+
+const rounds = data.turns.flatMap(t => t.rounds);
+const usage = rounds.filter(r => valid(r.input_tokens) && valid(r.cached_tokens));
+const sum = (list, value) => list.reduce((total, item) => total + value(item), 0);
+const input = sum(usage, r => r.input_tokens);
+const actions = data.events.filter(e => ["tool.call", "tool.exec"].includes(e.name || e.event || e.event_type)).length;
+byId("sid").textContent = join([data.sid, data.events[0]?.ts]);
+for (const [name, value] of [
+  ["会话时长", seconds(data.duration_ms)], ["用户轮次", data.turns.length],
+  ["LLM 轮次", rounds.length], ["工具调用", number(actions)],
+  ["首 Token P50", ms(median(rounds.map(r => r.ttft_ms).filter(valid)))],
+  ["输入缓存率", ratio(input ? sum(usage, r => r.cached_tokens)*100/input : null)]
+]) {
+  const kpi = el("div");
+  kpi.append(el("strong", "", value), el("small", "", name));
+  byId("kpis").append(kpi);
+}
+function mode(diagnostic) {
+  document.body.classList.toggle("diagnostic", diagnostic);
+  byId("read").setAttribute("aria-pressed", !diagnostic);
+  byId("diagnose").setAttribute("aria-pressed", diagnostic);
+}
+byId("read").onclick = () => mode(false);
+byId("diagnose").onclick = () => mode(true);
+
+// Sources may only be relative URLs generated by the exporter or embedded raster images.
+const local = s => typeof s === "string" && !/^(?:[\\/]|[a-z]+:)|[\x00-\x20\\]/i.test(s) && s;
+const video = byId("video");
+if (local(data.video)) {
+  byId("media-clock").textContent = data.video_clock === "measured" ? "实测 · 已按录屏时钟对齐" : "≈推算 · 以首条事件为零点，画面可能有偏移";
+  video.src = data.video;
+  byId("media").hidden = false;
+}
+let pending;
+function seek(at) {
+  if (!data.video || !valid(at)) return;
+  pending = Math.max(0, (at + (data.video_offset_ms || 0))/1000);
+  if (video.readyState) video.currentTime = pending;
+}
+video.onloadedmetadata = () => { if (valid(pending)) video.currentTime = pending; };
+
+function frameView(frame, point, zoom) {
+  const fig = el("figure");
+  const caption = el("figcaption", "", frame?.binding || "未记录截图");
+  const src = frame?.src;
+  if (frame && !src) caption.append(" · 文件不可用");
+  if (local(src) || /^data:image\/(?:jpeg|png|webp|gif);base64,/i.test(src || "")) {
+    const box = zoom ? button("", zoom) : el("div");
+    box.className = "frame";
+    if (zoom) box.title = "放大截图";
+    const image = el("img");
+    image.alt = frame.name || "截图";
+    image.loading = zoom ? "lazy" : "eager";
+    image.onerror = () => { box.hidden = true; caption.append(" · 图片不可用"); };
+    const h = frame.height, w = frame.width;
+    if (h > 0 && w > 0) { image.height = h; image.width = w; }
+    image.src = src;
+    box.append(image);
+    if (frame.picture_h > 0 && frame.picture_h < h) {
+      const split = el("span", "split");
+      split.style.top = frame.picture_h/h*100 + "%";
+      box.append(split);
+      caption.append(" · 多屏分隔 y=" + frame.picture_h);
+    }
+    if (point && w > 0 && h > 0) {
+      const mark = el("span", "target");
+      mark.style.left = point.x/w*100 + "%";
+      mark.style.top = point.y/h*100 + "%";
+      box.append(mark);
+      caption.append(" · ⌖ " + point.x + ", " + point.y);
+    }
+    fig.append(box);
+  }
+  fig.append(caption);
+  if (frame) fig.append(el("small", "diagnostic-only mono", join([frame.name,
+    frame.width && frame.height ? frame.width + " × " + frame.height : ""])));
+  return fig;
+}
+const dialog = byId("lightbox");
+byId("close").onclick = () => dialog.close();
+function gallery(r, label) {
+  const points = r.groups.flatMap(g => g.actions).filter(a => valid(a.x) && valid(a.y));
+  const open = (point, compare) => {
+    byId("preview-title").textContent = label + (compare ? " · 输入与后续截图" : "");
+    const preview = byId("preview");
+    preview.replaceChildren(frameView(r.frame, point));
+    if (compare) preview.append(frameView(r.after));
+    if (!dialog.open) dialog.showModal();
+  };
+  const view = frameView(r.frame, points[0], () => open(points[0], false));
+  const controls = el("div", "row");
+  if (r.after?.src) controls.append(button("前后对比", () => open(points[0], true)));
+  if (points.length && r.frame?.src) controls.append(button("隐藏准星", e => {
+    const mark = view.querySelector(".target");
+    if (mark) {
+      mark.hidden = !mark.hidden;
+      e.currentTarget.textContent = mark.hidden ? "显示准星" : "隐藏准星";
+    }
+  }));
+  view.append(controls);
+  return {view, open};
+}
+
+function wire(text) {
+  const pre = el("pre");
+  text.split("\n").forEach((line, i) => {
+    const row = el("span", "wire-line");
+    row.dataset.line = i+1;
+    const match = line.match(/^(\s*(?:move|click|press|text|hotkey|ink|label|pen|circle|rect|line|polyline|canvas|wait|sleep|see_screen|open_app|stop|done|clear|scroll|drag))\b/i);
+    if (match) {
+      row.append(el("b", "aqua", match[1]));
+      const args = line.slice(match[1].length).split(/(-?\d+(?:\.\d+)?)/g);
+      args.forEach((arg, j) => row.append(j%2 ? el("span", "gold", arg) : arg));
+    } else {
+      row.textContent = line;
+      row.classList.add(line.startsWith("+") ? "aqua" : line.startsWith("-") ? "red" : "lilac");
+    }
+    if (i) pre.append("\n");
+    pre.append(row);
+  });
+  return pre;
+}
+
+function steps(g, t, open) {
+  const list = el("div", "steps");
+  for (const a of g.actions) {
+    const row = el("div", "step row");
+    const state = a.ok === false ? "✗" : a.ok === true ? "✓" : "·";
+    row.append(el("span", "meta", a.step == null ? "" : "#" + a.step),
+      el("span", a.ok === false ? "red" : "", state + " " + (a.text || a.tool || "")),
+      el("span", "meta", relative(a.at_ms, t.at_ms) + " / " + ms(a.duration_ms)));
+    if (valid(a.x) && valid(a.y)) row.append(button("⌖ " + a.x + "," + a.y, () => open(a, false)));
+    if (a.error) row.append(el("span", "red", a.error));
+    list.append(row);
+  }
+  return list;
+}
+
+function showIssues(box, issues) {
+  for (const issue of issues || []) box.append(el("div", "note error", issue));
+}
+
+const statusNames = new Map([["completed", "完成"], ["incomplete", "未完整记录"], ["interrupted", "中断"],
+  ["error", "错误"], ["failed", "失败"], ["reply", "已回复"], ["cancelled", "取消"]]);
+const statusText = item => statusNames.get(item.status) || item.status || "状态未知";
+
+function roundCard(t, r, id) {
+  const card = el("section", "round");
+  card.id = id;
+  const label = "LLM Round #" + r.round;
+  const title = el("div", "row");
+  const link = el("a", "sky", label);
+  link.href = "#" + id;
+  const heading = el("h3");
+  heading.append(link);
+  title.append(heading, el("span", "tag", r.reason), el("span", problem(r) ? "gold" : "meta", "生成 · " + statusText(r)),
+    el("span", "end mono", "请求 " + (r.estimated ? "≈" : "") + relative(r.at_ms, t.at_ms)));
+  const clocks = el("div", "row metrics");
+  const first = valid(r.ttft_ms) || !valid(r.ttfb_ms) ? kv("首 Token", ms(r.ttft_ms)) : kv("TTFB", ms(r.ttfb_ms));
+  clocks.append(first);
+  if (valid(r.ttft_ms) && valid(r.ttfb_ms)) clocks.append(kv("TTFB", ms(r.ttfb_ms)));
+  clocks.append(kv("模型耗时", (r.estimated && valid(r.duration_ms) ? "≈" : "") + ms(r.duration_ms)),
+    kv("Token 入 / 出", number(r.input_tokens) + " / " + number(r.output_tokens)),
+    kv("缓存", number(r.cached_tokens) + " (" + ratio(r.cache_pct) + ")"));
+  card.append(title, clocks);
+  if (r.cache_warning) card.append(el("div", "note", r.cache_warning));
+  showIssues(card, r.issues);
+  const diag = el("div", "row meta diagnostic-only");
+  diag.append(el("span", "mono", r.call_id), kv("创建", relative(r.created_ms, t.at_ms)),
+    kv("首 Token", relative(r.first_ms, t.at_ms)), kv("结束", relative(r.done_ms, t.at_ms)));
+  card.append(diag);
+  const body = el("div", "round-body");
+  const media = gallery(r, "T" + t.turn + " · " + label);
+  const output = el("div");
+  if (r.narration) output.append(el("p", "quote", "💬 " + r.narration));
+  else output.append(el("small", "", r.wire ? "无自然语言旁白" : "未记录旁白"));
+  for (const answer of r.visual) output.append(el("p", "visual", "屏幕回答 · " + answer));
+  const actions = el("div", "actions");
+  for (const g of r.groups) {
+    if (g.kind === "error" || g.kind === "interrupt" || g.actions.some(a => a.ok === false)) {
+      actions.append(el("div", "note error", g.summary), steps(g, t, media.open));
+    } else {
+      actions.append(fold(g.summary, () => steps(g, t, media.open)));
+    }
+  }
+  if (!r.groups.length) actions.append(el("small", "", "未记录执行动作"));
+  output.append(actions);
+  if (r.truncated) output.append(el("p", "gold", "原始日志已截断，无法还原缺失内容"));
+  if (r.wire) output.append(fold("原始 Wire · " + r.wire.split("\n").length + " 行", () => wire(r.wire), "wire"));
+  output.append(raw(r.events));
+  body.append(media.view, output);
+  card.append(body);
+  card.onclick = event => {
+    event.stopPropagation();
+    if (!event.target.closest("button,details")) seek(r.at_ms);
+  };
+  return card;
+}
+
+function voiceLane(t) {
+  const lane = el("div", "lane");
+  const line = el("div", "row");
+  line.append(el("strong", "aqua", "🎙 ASR 与触发"));
+  const anchor = el("select", "end");
+  anchor.setAttribute("aria-label", "相对时间锚点");
+  const stop = new Option((t.speech_end_estimated ? "≈ " : "") + "最后发声 = 0 ms", "speech");
+  stop.disabled = !valid(t.speech_end_ms);
+  anchor.append(new Option("turn.start = 0 ms", "turn"), stop);
+  line.append(anchor);
+  const points = el("div", "row points");
+  lane.append(line, points);
+  function paint() {
+    points.replaceChildren();
+    const base = anchor.value === "turn" ? t.at_ms : t.speech_end_ms;
+    const approximate = anchor.value === "speech" && t.speech_end_estimated;
+    const events = [...t.voice];
+    if (t.rounds.length) {
+      const r = t.rounds[0];
+      const byteOnly = !valid(r.first_ms) && valid(r.at_ms) && valid(r.ttfb_ms);
+      events.push({at_ms:r.at_ms, label:"LLM 请求", evidence:r.estimated ? "≈推算" : "实测"},
+        byteOnly ? {at_ms:r.at_ms+r.ttfb_ms, label:"首字节", evidence:"≈推算"} :
+          {at_ms:r.first_ms, label:"首 Token", evidence:"实测"},
+        {at_ms:r.done_ms, label:"首轮生成结束", evidence:"实测"});
+    }
+    events.sort((a,b) => (a.at_ms ?? Infinity) - (b.at_ms ?? Infinity));
+    const holds = new Set(events.filter(e => e.label === "Smart-Turn" && /^hold/i.test(e.detail)));
+    for (const e of events) {
+      const evidence = !valid(e.at_ms) || !valid(base) ? "未记录" :
+        (approximate && e.evidence === "实测" ? "≈推算" : e.evidence);
+      const inferred = evidence !== "实测";
+      const point = el("span", "point" + (inferred ? " approx" : ""), e.label);
+      point.title = join([e.detail, evidence]);
+      if (e.detail) point.append(el("span", "meta", " " + e.detail));
+      point.append(el("b", "", (approximate && valid(e.at_ms) ? "≈" : "") + relative(e.at_ms, base)));
+      point.append(el("small", inferred ? " gold" : "diagnostic-only", " " + evidence));
+      if (holds.size > 1 && holds.has(e)) {
+        if (e === holds.values().next().value) points.append(el("span", "point reading-only", "Smart-Turn Hold ×" + holds.size));
+        point.classList.add("diagnostic-only");
+      }
+      points.append(point);
+    }
+  }
+  anchor.onchange = paint;
+  paint();
+  return lane;
+}
+
+const problem = item => item.issues?.length || /fail|error|interrupt|cancel|abort|budget|incomplete|中断|取消|错误/.test(item.status);
+const filters = [
+  ["全部", () => true],
+  ["异常与打断", t => problem(t) || t.rounds.some(r => problem(r) || r.cache_warning ||
+    r.groups.some(g => g.kind === "error" || g.kind === "interrupt"))],
+  ["多轮续跑", t => t.rounds.length > 1],
+  ["慢响应", t => t.rounds.some(r => (r.ttft_ms ?? r.ttfb_ms) >= 2000)]
+];
+function turnCard(t) {
+  const card = el("article", "turn");
+  card.id = "turn-" + t.turn;
+  const top = el("div", "row");
+  const link = el("a", "aqua mono", "T" + t.turn);
+  link.href = "#" + card.id;
+  top.append(link, el("span", "meta", join([t.source, "会话 " + seconds(t.at_ms)])),
+    el("span", "end meta", "持续 " + seconds(t.duration_ms)), el("span", "tag" + (problem(t) ? " gold" : ""), statusText(t)));
+  card.append(top, el("h2", "", t.text || "未记录用户原话"));
+  if (t.effective_prompt && t.effective_prompt !== t.text) {
+    card.append(fold("合并后的实际输入", () => el("pre", "", t.effective_prompt)));
+  }
+  showIssues(card, t.issues);
+  if (t.voice.length || t.source === "voice") card.append(voiceLane(t));
+  const links = el("div", "row");
+  links.append(el("small", "", t.rounds.length ? "模型决策 × " + t.rounds.length : "未记录模型决策"));
+  card.append(links);
+  for (const r of t.rounds) {
+    const id = card.id + "-round-" + r.round;
+    const jump = el("a", "jump", "R" + r.round);
+    jump.href = "#" + id;
+    jump.onclick = event => { event.stopPropagation(); seek(r.at_ms); };
+    links.append(jump);
+    card.append(roundCard(t, r, id));
+  }
+  card.append(raw(t.events, "本轮全部事件"));
+  card.onclick = event => {
+    if (!event.target.closest("details,select,button")) seek(t.at_ms);
+  };
+  return card;
+}
+
+const story = byId("story");
+const lifecycle = data.lifecycle.slice();
+function addLifecycle(before) {
+  while (lifecycle.length && lifecycle[0].event < before) {
+    const e = lifecycle.shift();
+    const row = el("div", "lifecycle", join([seconds(e.at_ms), e.label]));
+    row.title = "Session Lifecycle";
+    story.append(row);
+  }
+}
+const entries = data.turns.map(t => {
+  addLifecycle(t.events[0] ?? Infinity);
+  const card = turnCard(t);
+  const link = el("a");
+  link.href = "#" + card.id;
+  link.onclick = () => seek(t.at_ms);
+  link.append(el("small", problem(t) ? "gold" : "aqua", join(["T" + t.turn, statusText(t)])),
+    el("b", "", t.text || "未记录用户原话"),
+    el("small", "", t.rounds.length + " 轮 · " + seconds(t.duration_ms)));
+  byId("toc").append(link);
+  story.append(card);
+  return {t, card, link};
+});
+addLifecycle(Infinity);
+byId("session-events").append(raw(data.events.map((_, i) => i), "会话全部事件"));
+const empty = el("p", "meta");
+story.append(empty);
+
+let selected = 0;
+const search = byId("search");
+const chips = filters.map(([label], i) => {
+  const b = button(label, () => { selected = i; update(); });
+  if (label === "慢响应") b.title = "首 Token 或 TTFB ≥ 2 秒";
+  byId("filters").append(b);
+  return b;
+});
+
+function update() {
+  const query = search.value.trim().toLowerCase();
+  const includes = text => String(text).toLowerCase().includes(query);
+  const matches = item => includes(item.text || "") || item.events.some(i => includes(JSON.stringify(data.events[i])));
+  chips.forEach((b, i) => b.setAttribute("aria-pressed", selected === i));
+  let count = 0;
+  for (const {t, card, link} of entries) {
+    const visible = filters[selected][1](t) && (!query || matches(t));
+    card.hidden = link.hidden = !visible;
+    if (!visible) continue;
+    count++;
+    card.querySelectorAll(".round").forEach((section, i) => {
+      const r = t.rounds[i];
+      const hit = !!query && matches(r);
+      section.classList.toggle("match", hit);
+      const detail = section.querySelector(".wire");
+      if (detail && hit && includes(r.wire)) detail.open = true;
+    });
+  }
+  for (const row of story.querySelectorAll(".lifecycle")) row.hidden = !!(query || selected);
+  byId("count").textContent = "对话目录 · " + count + " / " + entries.length;
+  empty.hidden = count > 0;
+  empty.textContent = entries.length ? "没有匹配的用户轮次，请调整搜索或筛选。" : "未记录用户轮次。可查看会话全部事件。";
+  highlight();
+}
+function highlight() {
+  let current;
+  for (const item of entries) {
+    if (item.card.hidden) continue;
+    if (current && item.card.getBoundingClientRect().top > 96) break;
+    current = item;
+  }
+  for (const item of entries) item.link.setAttribute("aria-current", item === current);
+}
+search.oninput = update;
+window.addEventListener("scroll", highlight, {passive:true});
+update();
+if (location.hash) document.getElementById(location.hash.slice(1))?.scrollIntoView();
+</script>
+</body>
+</html>

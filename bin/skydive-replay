@@ -1,0 +1,49 @@
+#!/usr/bin/env python3
+"""Generate offline reports without installing a package or starting a server."""
+import argparse
+from pathlib import Path
+import sys
+import webbrowser
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skydive-replay"))
+from exporter import generate
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("source", nargs="?", type=Path, metavar="BUNDLE_OR_JSONL")
+    source.add_argument("--all", type=Path, metavar="LOGS_DIR",
+                        help="process each copilot-auto-* directory, continuing past failures")
+    parser.add_argument("--out", type=Path, help="default: replay.html next to the log")
+    parser.add_argument("--sid", help="select one session (default: last active SID)")
+    parser.add_argument("--portable", action="store_true",
+                        help="embed referenced screenshots and omit external video")
+    parser.add_argument("--open", action="store_true", help="open the report in a browser")
+    args = parser.parse_args()
+    if args.all:
+        if args.out or args.open:
+            parser.error("--all cannot be combined with --out or --open")
+        bundles = sorted(p for p in args.all.expanduser().glob("copilot-auto-*")
+                         if p.is_dir() and not p.is_symlink())
+        if not bundles:
+            parser.error("no copilot-auto-* bundles found")
+    else:
+        bundles = [args.source]
+
+    failed = 0
+    for bundle in bundles:
+        try:
+            report = generate(bundle, args.out, args.sid, args.portable)
+            print(f"{report.parent.name}/{report.name}" if args.all else report.name)
+            if args.open:
+                webbrowser.open(report.as_uri())
+        except (OSError, ValueError, RuntimeError) as exc:
+            failed += 1
+            reason = exc.strerror if isinstance(exc, OSError) else str(exc)
+            print(f"skydive-replay: {bundle.name}: {reason}", file=sys.stderr)
+    return int(failed > 0)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

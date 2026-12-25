@@ -1654,6 +1654,18 @@ class MacAudioVideoRecorder:
         return rec_rc, err_text, mux_ok
 
 
+def generate_replay(bundle_dir: Path, sid: str) -> None:
+    """Keep the optional viewer isolated from the recorder and its event loop."""
+    cli = Path(__file__).resolve().with_name("skydive-replay")
+    try:
+        subprocess.run(
+            [sys.executable, str(cli), str(bundle_dir), "--sid", sid],
+            check=True, timeout=15, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        log(f"Replay generation skipped ({type(exc).__name__}); retry with skydive-replay")
+
+
 class CopilotRecordingSession:
     """Dedicated screen-recording + telemetry archive bundle for CopilotSkydive."""
 
@@ -1855,6 +1867,9 @@ class CopilotRecordingSession:
         else:
             lines.append("- （无文本提示或已开启脱敏）")
         self.md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        if self.events_path.is_file():
+            generate_replay(self.bundle_dir, self.sid)
 
         log(
             f"COPILOT SESSION STOP  sid={self.sid} dur={duration:.1f}s "
