@@ -301,6 +301,37 @@ class SigningIdentityTests(unittest.TestCase):
         self.assertEqual(ci_env.identity, "-")
         self.assertTrue(ci_env.adhoc)
 
+    def test_inspect_bundle_signature_extracts_leaf_sha1_and_detects_same_cn_renewal(self):
+        mod = load_auto_record_module()
+        import hashlib
+
+        leaf_der = b"synthetic-leaf-certificate-der-bytes"
+        expected_sha = hashlib.sha1(leaf_der).hexdigest().upper()
+        other_sha = "F" * 40
+        cn = "Apple Development: Renewed User (TEAM1)"
+
+        with tempfile.TemporaryDirectory() as td:
+            app = Path(td) / "SkydiveCapture.app"
+            (app / "Contents" / "_CodeSignature").mkdir(parents=True)
+
+            def fake_codesign(cmd, **kwargs):
+                prefix_arg = next(a for a in cmd if a.startswith("--extract-certificates="))
+                prefix = prefix_arg.split("=", 1)[1]
+                Path(f"{prefix}0").write_bytes(leaf_der)
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout="", stderr=f"Authority={cn}\nTeamIdentifier=TEAM1\n"
+                )
+
+            with mock.patch.object(mod, "find_media_tool", return_value="/usr/bin/codesign"), \
+                 mock.patch.object(subprocess, "run", side_effect=fake_codesign):
+                sig = mod.inspect_bundle_signature(app)
+
+        self.assertEqual(sig, mod.BundleSignature(adhoc=False, authority=cn, sha1=expected_sha))
+        # Exact SHA-1 matches; same CN with a different SHA-1 (renewed cert / explicit SHA-1) does NOT match.
+        self.assertTrue(mod._signature_matches(sig, mod.SigningIdentity(expected_sha, cn, False, cn)))
+        self.assertFalse(mod._signature_matches(sig, mod.SigningIdentity(other_sha, cn, False, cn)))
+        self.assertFalse(mod._signature_matches(sig, mod.SigningIdentity("-", "adhoc", True)))
+
 
 class NativeBuildTests(unittest.TestCase):
     @staticmethod
@@ -346,7 +377,7 @@ class NativeBuildTests(unittest.TestCase):
             compile_count = 0
             sign_calls: list[list[str]] = []
             verify_calls: list[list[str]] = []
-            signed_state = {"adhoc": False, "authority": cn}
+            signed_state = {"adhoc": False, "authority": cn, "sha1": sha1}
 
             def fake_run(cmd, **kwargs):
                 nonlocal compile_count
@@ -392,7 +423,9 @@ class NativeBuildTests(unittest.TestCase):
                      mod,
                      "inspect_bundle_signature",
                      side_effect=lambda _p: mod.BundleSignature(
-                         adhoc=signed_state["adhoc"], authority=signed_state["authority"]
+                         adhoc=signed_state["adhoc"],
+                         authority=signed_state["authority"],
+                         sha1=signed_state["sha1"],
                      ),
                  ), \
                  mock.patch.object(subprocess, "run", side_effect=fake_run) as run:
@@ -423,17 +456,30 @@ class NativeBuildTests(unittest.TestCase):
                 # Signing identity change invalidates cache even when mtimes are up to date (P2-1).
                 signed_state["adhoc"] = True
                 signed_state["authority"] = None
+                signed_state["sha1"] = None
                 mod._refresh_native_capture(root, app_bundle, compat_link=compat_link)
                 self.assertEqual(compile_count, 4)
                 signed_state["adhoc"] = False
                 signed_state["authority"] = cn
+                signed_state["sha1"] = sha1
+
+                # Same CN with a DIFFERENT leaf SHA-1 (renewed/duplicate cert or explicit SHA-1)
+                # must invalidate cache and re-sign!
+                renewed_sha = "C" * 40
+                sel_mock.return_value = mod.SigningIdentity(renewed_sha, f"{cn} ({renewed_sha[:8]})", False, cn)
+                mod._refresh_native_capture(root, app_bundle, compat_link=compat_link)
+                self.assertEqual(compile_count, 5)
+                self.assertEqual(sign_calls[-1][sign_calls[-1].index("--sign") + 1], renewed_sha)
+                signed_state["sha1"] = renewed_sha
 
                 # Switching to another signing authority also invalidates cache.
                 new_cn = "Apple Development: Other (TEAM2)"
-                sel_mock.return_value = mod.SigningIdentity("B" * 40, new_cn, False, new_cn)
+                new_sha = "B" * 40
+                sel_mock.return_value = mod.SigningIdentity(new_sha, new_cn, False, new_cn)
                 mod._refresh_native_capture(root, app_bundle, compat_link=compat_link)
-                self.assertEqual(compile_count, 5)
+                self.assertEqual(compile_count, 6)
                 signed_state["authority"] = new_cn
+                signed_state["sha1"] = new_sha
 
                 # Failed codesign verify preserves the last good bundle and cleans temp dirs.
                 os.utime(exe, (1, 1))
@@ -444,13 +490,13 @@ class NativeBuildTests(unittest.TestCase):
 
                 run.side_effect = fail_verify
                 mod._refresh_native_capture(root, app_bundle, compat_link=compat_link)
-                self.assertEqual(exe.read_bytes(), b"helper-5")
+                self.assertEqual(exe.read_bytes(), b"helper-6")
                 self.assertEqual(sorted(p.name for p in app_bundle.parent.iterdir()), ["SkydiveCapture.app", "skydive-capture"])
 
                 # Compiler timeout also preserves the last good bundle and leaves no temp clutter.
                 run.side_effect = subprocess.TimeoutExpired("swiftc", 60)
                 mod._refresh_native_capture(root, app_bundle, compat_link=compat_link)
-                self.assertEqual(exe.read_bytes(), b"helper-5")
+                self.assertEqual(exe.read_bytes(), b"helper-6")
                 self.assertEqual(sorted(p.name for p in app_bundle.parent.iterdir()), ["SkydiveCapture.app", "skydive-capture"])
 
     def test_install_native_capture_app_atomically_replaces_existing_bundle(self):
@@ -1078,6 +1124,30 @@ while True:
             self.assertFalse(mux_ok)
             self.assertEqual(video.read_bytes(), b"partial-after-ready")
             self.assertFalse(seen_dirs[0].exists())
+
+    def test_launchservices_poll_ignores_unlocked_lock_before_flock_or_pid(self):
+        with tempfile.TemporaryDirectory() as td:
+            status_dir = Path(td)
+            # Microsecond startup race: alive.lock exists from open(O_CREAT) before flock(LOCK_EX)
+            # and before pid/exit_code are published -> poll() must NOT falsely mark exited!
+            (status_dir / "alive.lock").write_bytes(b"")
+            handle = self.mod.LaunchServicesProcess(Path("/tmp/SkydiveCapture.app"), status_dir)
+            self.assertIsNone(handle.poll())
+            self.assertIsNone(handle.returncode)
+
+            # Once we actually observe alive.lock held (LOCK_EX), subsequent release DOES mark exited.
+            with mock.patch.object(handle, "_lock_held", return_value=True):
+                self.assertIsNone(handle.poll())
+            self.assertEqual(handle.poll(), 1)
+            self.assertEqual(handle.returncode, 1)
+
+            # Also verify exit_code alone marks exited when lock is not held.
+            status_dir2 = Path(td) / "s2"
+            status_dir2.mkdir()
+            (status_dir2 / "alive.lock").write_bytes(b"")
+            (status_dir2 / "exit_code").write_text("0\n", encoding="utf-8")
+            handle2 = self.mod.LaunchServicesProcess(Path("/tmp/SkydiveCapture.app"), status_dir2)
+            self.assertEqual(handle2.poll(), 0)
 
     def test_launchservices_never_signals_unowned_or_recycled_pid(self):
         with tempfile.TemporaryDirectory() as td:
