@@ -23,8 +23,9 @@ final class Movie {
     var ready: Bool { framesWritten > 0 }
 
     init(_ options: Options, width: Int, height: Int) throws {
+        guard let outputURL = options.output else { throw CaptureError("Expected --output PATH") }
         fps = options.fps
-        writer = try AVAssetWriter(outputURL: options.output, fileType: .mov)
+        writer = try AVAssetWriter(outputURL: outputURL, fileType: .mov)
         // Fragment in place rather than asking AVFoundation to remux at exit.
         // A forced quit can still leave completed fragments playable.
         writer.movieFragmentInterval = CMTime(value: 5, timescale: 1)
