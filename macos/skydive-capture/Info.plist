@@ -2,11 +2,31 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>Skydive Capture</string>
+    <key>CFBundleExecutable</key>
+    <string>skydive-capture</string>
     <key>CFBundleIdentifier</key>
     <string>com.skydive.observe.capture</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
     <key>CFBundleName</key>
     <string>Skydive Capture</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>LSBackgroundOnly</key>
+    <true/>
+    <key>LSMinimumSystemVersion</key>
+    <string>15.0</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>Include your voice alongside screen and system audio in local Skydive recordings.</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>Record the display and system audio for local Skydive observation archives.</string>
 </dict>
 </plist>

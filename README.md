@@ -38,13 +38,17 @@ skydive-observe-helper/
 
 ## Quick Start
 
-### 1. Build Native Probes & Install CLI Symlink
+### 1. Build Native Probes, Signed `SkydiveCapture.app` & Install CLI Symlink
 
 ```bash
 make install
 ```
 
-This compiles the probes, builds `.build/skydive-capture` on macOS 15+ and symlinks `bin/skydive-auto-record` to `~/.local/bin/skydive-auto-record`. The CLI also builds a missing helper or refreshes it when a Swift source or the embedded Info.plist changes. It replaces the binary atomically after a successful build. Run `make build-capture` with a macOS 15+ SDK before the first recording to avoid a cold compile. Grant screen/system audio recording and microphone permissions to the launching application. `--no-mic` disables both audio sources.
+This compiles the probes, builds and code-signs `.build/SkydiveCapture.app` on macOS 15+ (with a compatibility symlink at `.build/skydive-capture`), atomically installs the bundle to `~/Applications/SkydiveCapture.app`, and symlinks `bin/skydive-auto-record` / `bin/skydive-replay` into `~/.local/bin/`.
+
+- **Stable macOS TCC identity (`com.skydive.observe.capture`)**: `SkydiveCapture.app` is packaged as a background-only app (`LSBackgroundOnly = true`, so it never flashes a Dock icon or steals focus) and signed using the machine's local `Apple Development:` certificate (resolved by exact SHA-1 to avoid duplicate-CN ambiguity, verified with `codesign --verify --deep --strict`, falling back to adhoc `-` only in CI or when no local signing identity exists). Because `skydive-auto-record` launches the `.app` via LaunchServices (`/usr/bin/open -n -g`), `launchd` owns the recorder process and macOS attributes Screen Recording, System Audio, and Microphone permissions directly to `com.skydive.observe.capture` rather than `org.python.python` — surviving `brew upgrade python` and helper rebuilds.
+- **First-time permission grant**: After running `make install`, open **System Settings → Privacy & Security → Screen & System Audio Recording**, click **`+`**, and add `~/Applications/SkydiveCapture.app`. Also approve **Microphone** when prompted (or add `~/Applications/SkydiveCapture.app` under **Privacy & Security → Microphone**). `--no-mic` disables both audio sources.
+- **Auto-refresh**: `skydive-auto-record` automatically rebuilds, re-signs, and atomically swaps `.build/SkydiveCapture.app` when any Swift source or `Info.plist` changes. Run `make build-capture` with a macOS 15+ SDK before the first recording to avoid a cold compile.
 
 ### 2. Run the Auto-Recording Helper Daemon
 
@@ -59,14 +63,16 @@ skydive-auto-record compact              # Compress existing non-HEVC recording.
 - **Copilot Skydive** archives land in `~/Desktop/copilot-skydive-logs/copilot-auto-<sid>-<YYYYMMDD-HHMMSS>/` (`recording.mov`, sliced `events.jsonl`, `frames/`, `summary.md`, `summary.meta.json`).
 - **ChatGPT Skydive** archives land in `~/Desktop/skydive-logs/auto-s<N>-<YYYYMMDD-HHMMSS>/` (`recording.mov`, `sd.sh media` logs, `sd.sh all` network/HTTP/DB/probe/overlay/pcap session).
 - **Native recording (macOS 15+)**: ScreenCaptureKit supplies video and system audio. The same Swift process opens the default microphone through AVFoundation before starting screen capture. The mixer places each packet by host-clock timestamp relative to the first video frame, leaves silence for gaps and soft-limits loud peaks into a single 48 kHz mono AAC track. VideoToolbox writes HEVC (`hvc1`, up to 1440 px wide at 12 fps by default) directly to a fragmented MOV.
-- **Device and encoder recovery**: Core Audio default-input notifications and session errors rebind the microphone without restarting screen capture. Missing mic permission or hardware leaves system sound available. Static desktops and brief stalls hold the last frame. SIGINT and SIGTERM drain both tracks to a common endpoint; an unrecoverable stall attempts to finish the partial recording and reports failure. Check `recorder_backend`, `audio_mode`, `mic_lead_ms`, packet counts and `recorder_stderr` in `summary.meta.json`.
+- **Device and encoder recovery**: Core Audio default-input notifications and session errors rebind the microphone without restarting screen capture. Missing mic permission or hardware leaves system sound available. Static desktops and brief stalls hold the last frame. SIGINT and SIGTERM drain both tracks to a common endpoint; an unrecoverable stall attempts to finish the partial recording and reports failure. Check `recorder_backend`, `recorder_launch_mode`, `audio_mode`, `mic_lead_ms`, packet counts and `recorder_stderr` in `summary.meta.json`.
 - **Fallback**: if the native helper is unavailable or fails before `READY`, use `screencapture` with an external FFmpeg mic when available. Both receive SIGINT before either is reaped. The mux estimates mic lead from continuous system audio (or video), accounting for the first PTS. It skips correction if a recorder exited early, bounds shifts to 3 s and requires at least 250 ms of mic audio after trimming. The 1.5% drift check applies only to references of at least 120 s. Abnormal drift keeps `.mic.wav` for diagnosis. Audio is padded/trimmed to video duration. HEVC failure falls back to stream copy. After `READY`, an error is reported without replacing the native file.
 - **Retention**: completed bundles older than 60s are pruned oldest-first when an output directory exceeds `3.0 GB`.
 
 | Environment Variable | Default | Description |
 | --- | --- | --- |
 | `SKYDIVE_RECORD_NATIVE` | `1` | Set to `0` to force the legacy recording path. |
-| `SKYDIVE_CAPTURE_BIN` | unset | Explicit native executable; bypasses the local build and mtime check. |
+| `SKYDIVE_CAPTURE_BIN` | unset | Explicit `.app` bundle (launched via LaunchServices) or bare native executable (launched directly via `Popen`); bypasses the local build and mtime check. |
+| `SKYDIVE_CAPTURE_DIRECT` | `0` | Set to `1` to launch the native binary directly via `Popen` pipes instead of LaunchServices `/usr/bin/open`. |
+| `SKYDIVE_SIGN_IDENTITY` | auto | Override the `codesign` identity (40-char SHA-1, certificate name/substring, or `-` for adhoc). Defaults to the local `Apple Development:` certificate SHA-1. |
 | `SKYDIVE_RECORD_COMPRESS` | `1` | Set to `0` for native H.264 at display resolution, 30 fps and 160k AAC, or stream copy on the legacy path. |
 | `SKYDIVE_RECORD_MAX_WIDTH` | `1440` | Max video width (never upscales; keeps even dimensions). |
 | `SKYDIVE_RECORD_FPS` | `12` | Output frame rate for compressed recordings. |
