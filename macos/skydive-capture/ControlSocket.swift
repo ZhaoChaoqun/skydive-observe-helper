@@ -204,7 +204,7 @@ final class ControlSocket {
         guard let obj = try? JSONSerialization.jsonObject(with: Data(trimmed.utf8)),
               let dict = obj as? [String: Any],
               let cmd = dict["cmd"] as? String, !cmd.isEmpty else {
-            sendJSON(["ok": false, "error": "Invalid JSON command"], to: client)
+            guard sendJSON(["ok": false, "error": "Invalid JSON command"], to: client) else { return }
             if client.eofSeen && client.buffer.isEmpty {
                 closeClient(client)
             } else {
@@ -218,8 +218,9 @@ final class ControlSocket {
             guard let self else { return }
             self.queue.async { [weak self, weak client] in
                 guard let self, let client, !client.closed else { return }
-                self.sendJSON(response, to: client)
+                let sent = self.sendJSON(response, to: client)
                 client.awaitingResponse = false
+                guard sent else { return }
                 if cmd == "shutdown" || (client.eofSeen && client.buffer.isEmpty) {
                     self.closeClient(client)
                 } else {
@@ -229,17 +230,20 @@ final class ControlSocket {
         }
     }
 
-    private func sendJSON(_ object: [String: Any], to client: Client) {
-        guard !client.closed else { return }
+    @discardableResult
+    private func sendJSON(_ object: [String: Any], to client: Client) -> Bool {
+        guard !client.closed else { return false }
         guard var data = try? JSONSerialization.data(withJSONObject: object, options: []) else {
-            return
+            closeClient(client)
+            return false
         }
         data.append(0x0A)
+        var completed = false
         data.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
             var offset = 0
             let total = raw.count
-            let deadline = Date().addingTimeInterval(2.0)
+            let deadline = Date().addingTimeInterval(0.1)
             while offset < total {
                 let written = Darwin.write(client.fd, base.advanced(by: offset), total - offset)
                 if written > 0 {
@@ -249,12 +253,17 @@ final class ControlSocket {
                 } else if written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
                     if Date() >= deadline { break }
                     var pfd = pollfd(fd: client.fd, events: Int16(POLLOUT), revents: 0)
-                    _ = Darwin.poll(&pfd, 1, 50)
+                    _ = Darwin.poll(&pfd, 1, 10)
                 } else {
                     break
                 }
             }
+            completed = (offset == total)
         }
+        if !completed {
+            closeClient(client)
+        }
+        return completed
     }
 
     private func closeClient(_ client: Client) {

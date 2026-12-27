@@ -185,6 +185,28 @@ struct AudioRingBuffer {
     }
 }
 
+enum ClipAudioSchedule {
+    static let reorderSamples = Int64(AudioTimeline.rate * 35 / 100) // 350 ms Bluetooth/SCStream jitter window
+    static let stopAudioSettleSec = 0.35
+
+    /// Computes the next safe audio sample boundary for a clip writer without
+    /// advancing past `finalAudioEndSample` before the 350 ms reorder window settles.
+    static func target(
+        audioCursor: Int64,
+        nowSample: Int64,
+        stopElapsedSec: Double?,
+        finalAudioEndSample: Int64?
+    ) -> (targetEnd: Int64, flushingFinalTail: Bool) {
+        let liveTarget = max(audioCursor, nowSample - reorderSamples)
+        guard let stopElapsedSec, let finalEnd = finalAudioEndSample else {
+            return (liveTarget, false)
+        }
+        let settled = stopElapsedSec >= stopAudioSettleSec
+        let targetEnd = settled ? finalEnd : min(finalEnd, liveTarget)
+        return (targetEnd, targetEnd == finalEnd)
+    }
+}
+
 enum SampleBufferRetime {
     static func isSyncSample(_ sample: CMSampleBuffer) -> Bool {
         guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)

@@ -185,7 +185,6 @@ final class Recorder: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Sen
 
     // Keep the main run loop alive for Core Audio route / capture notifications.
     static func main() {
-        signal(SIGPIPE, SIG_IGN)
         Task { @MainActor in await run() }
         CFRunLoopRun()
     }
@@ -224,6 +223,7 @@ final class Recorder: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Sen
             }
             let selectedDisplay = displays[options.display - 1]
             if options.replayDaemon {
+                signal(SIGPIPE, SIG_IGN)
                 let daemon = try ReplayDaemon(
                     options, display: selectedDisplay, allowMic: mic, status: status
                 )

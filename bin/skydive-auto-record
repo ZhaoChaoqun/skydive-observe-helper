@@ -487,6 +487,12 @@ COPILOT_REAL_INTERACTION_EVENTS = {
     "assistant.first_token",
     "assistant.reply",
 }
+COPILOT_PRESERVE_SPEECH_EVENTS = {
+    "voice.transcript_final",
+    "voice.asr_final",
+    "voice.partial",
+    "error",
+}
 COPILOT_ACTIVITY_EVENTS = {
     "turn.start",
     "user.input",
@@ -514,10 +520,6 @@ COPILOT_ACTIVITY_EVENTS = {
     "protocol.ab_timing",
     "ws.event",
     "error",
-}
-COPILOT_STOP_EVENTS = {
-    "turn.end",
-    "voice_session_stopped",
 }
 
 
@@ -577,7 +579,7 @@ class CopilotTelemetryWatcher:
             name = str(evt.get("name") or "")
             if name == "voice_session_started":
                 return True
-            if name in ("voice_session_stopped", "session.end"):
+            if name in ("voice_session_stopped", "session.end", "session.start"):
                 return False
         return False
 
@@ -1207,14 +1209,25 @@ def native_capture_binary() -> Path | None:
     return target.executable if target is not None else None
 
 
-def build_native_capture_args(
-    video_path: Path, display: int, config: CompressionConfig,
-    *, with_mic: bool, show_clicks: bool,
+def _native_encoding_args(
+    display: int,
+    config: CompressionConfig,
+    *,
+    with_mic: bool,
+    show_clicks: bool,
 ) -> list[str]:
-    args = ["--output", str(video_path), "--display", str(display)]
+    args = ["--display", str(display)]
     if config.enabled:
-        args.extend(["--width", str(config.max_width), "--fps", str(config.fps),
-                     "--quality", str(config.hevc_quality), "--audio-bitrate", config.audio_bitrate])
+        args.extend([
+            "--width",
+            str(config.max_width),
+            "--fps",
+            str(config.fps),
+            "--quality",
+            str(config.hevc_quality),
+            "--audio-bitrate",
+            config.audio_bitrate,
+        ])
     else:
         args.extend(["--codec", "h264", "--width", "0", "--fps", "30", "--audio-bitrate", "160k"])
     if not with_mic:
@@ -1222,6 +1235,17 @@ def build_native_capture_args(
     if show_clicks:
         args.append("--show-clicks")
     return args
+
+
+def build_native_capture_args(
+    video_path: Path, display: int, config: CompressionConfig,
+    *, with_mic: bool, show_clicks: bool,
+) -> list[str]:
+    return [
+        "--output",
+        str(video_path),
+        *_native_encoding_args(display, config, with_mic=with_mic, show_clicks=show_clicks),
+    ]
 
 
 def build_native_capture_cmd(
@@ -1246,33 +1270,55 @@ def build_native_replay_daemon_args(
     show_clicks: bool,
 ) -> list[str]:
     clamped = max(MIN_PRE_ROLL_SEC, min(MAX_PRE_ROLL_SEC, float(pre_roll)))
-    args = [
+    return [
         "--replay-daemon",
         "--control-dir",
         str(control_dir),
         "--pre-roll",
         f"{clamped:g}",
-        "--display",
-        str(display),
+        *_native_encoding_args(display, config, with_mic=with_mic, show_clicks=show_clicks),
     ]
-    if config.enabled:
-        args.extend([
-            "--width",
-            str(config.max_width),
-            "--fps",
-            str(config.fps),
-            "--quality",
-            str(config.hevc_quality),
-            "--audio-bitrate",
-            config.audio_bitrate,
-        ])
-    else:
-        args.extend(["--codec", "h264", "--width", "0", "--fps", "30", "--audio-bitrate", "160k"])
+
+
+def _resolve_native_audio_mode(
+    with_mic: bool, current_mode: str, native_packets: Mapping[str, int]
+) -> str:
+    mic = native_packets.get("mic_packets", current_mode.startswith("native_mic"))
+    system = native_packets.get("system_packets", "system_audio" in current_mode)
     if not with_mic:
-        args.append("--no-mic")
-    if show_clicks:
-        args.append("--show-clicks")
-    return args
+        return "none"
+    if mic:
+        return "native_mic+system_audio" if system else "native_mic_only"
+    return "native_system_audio" if system else "none"
+
+
+def _launch_launchservices_handle(
+    app_bundle: Path, capture_args: Sequence[str], *, prefix: str
+) -> tuple[LaunchServicesProcess, str | None, bool]:
+    status_dir = Path(tempfile.mkdtemp(prefix=prefix))
+    handle = LaunchServicesProcess(app_bundle, status_dir)
+    handle.arm()
+    open_cmd = build_launchservices_open_cmd(app_bundle, capture_args, status_dir)
+    try:
+        launched = subprocess.run(
+            open_cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=NATIVE_START_TIMEOUT,
+        )
+    except OSError as exc:
+        return handle, f"failed to launch {app_bundle.name} via open ({exc})", False
+    except subprocess.SubprocessError as exc:
+        return handle, f"failed to launch {app_bundle.name} via open ({exc})", True
+    if launched.returncode != 0:
+        open_err = (launched.stderr or b"").decode("utf-8", "replace").strip()
+        return (
+            handle,
+            f"open failed for {app_bundle.name} (open_rc={launched.returncode}, {open_err})",
+            True,
+        )
+    return handle, None, True
 
 
 def build_launchservices_open_cmd(
@@ -2338,40 +2384,16 @@ class MacAudioVideoRecorder:
         return False
 
     def _start_native_app(self, app_bundle: Path) -> bool:
-        status_dir = Path(tempfile.mkdtemp(prefix="skydive-capture-"))
-        handle = LaunchServicesProcess(app_bundle, status_dir)
-        handle.arm()
         capture_args = build_native_capture_args(
             self.video_path, self.display, self.compression_config,
             with_mic=self.with_mic, show_clicks=self.show_clicks,
         )
-        open_cmd = build_launchservices_open_cmd(app_bundle, capture_args, status_dir)
-        try:
-            launched = subprocess.run(
-                open_cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=NATIVE_START_TIMEOUT,
-            )
-        except OSError as exc:
+        handle, launch_err, wait_if_unseen = _launch_launchservices_handle(
+            app_bundle, capture_args, prefix="skydive-capture-"
+        )
+        if launch_err is not None:
             return self._abort_launchservices_start(
-                handle,
-                f"failed to launch {app_bundle.name} via open ({exc})",
-                wait_if_unseen=False,
-            )
-        except subprocess.SubprocessError as exc:
-            return self._abort_launchservices_start(
-                handle,
-                f"failed to launch {app_bundle.name} via open ({exc})",
-                wait_if_unseen=True,
-            )
-        if launched.returncode != 0:
-            open_err = (launched.stderr or b"").decode("utf-8", "replace").strip()
-            return self._abort_launchservices_start(
-                handle,
-                f"open failed for {app_bundle.name} (open_rc={launched.returncode}, {open_err})",
-                wait_if_unseen=True,
+                handle, launch_err, wait_if_unseen=wait_if_unseen
             )
         try:
             mode = handle.wait_ready(timeout=NATIVE_START_TIMEOUT)
@@ -2475,14 +2497,9 @@ class MacAudioVideoRecorder:
         # omit either counter, in which case retain that track's startup status.
         for key, value in re.findall(r"\b(mic_packets|system_packets)=(\d+)\b", stderr):
             self.native_packets[key] = int(value)
-        mic = self.native_packets.get("mic_packets", self.audio_mode.startswith("native_mic"))
-        system = self.native_packets.get("system_packets", "system_audio" in self.audio_mode)
-        if not self.with_mic:
-            self.audio_mode = "none"
-        elif mic:
-            self.audio_mode = "native_mic+system_audio" if system else "native_mic_only"
-        else:
-            self.audio_mode = "native_system_audio" if system else "none"
+        self.audio_mode = _resolve_native_audio_mode(
+            self.with_mic, self.audio_mode, self.native_packets
+        )
 
     @staticmethod
     def _reap_proc(
@@ -2684,6 +2701,10 @@ class MacAudioVideoRecorder:
 class ReplayDaemonError(RuntimeError):
     """Raised when the native replay buffer daemon cannot be reached or rejects a command."""
 
+    def __init__(self, message: str, *, server_rejected: bool = False) -> None:
+        super().__init__(message)
+        self.server_rejected = server_rejected
+
 
 class ReplayDaemonClient:
     """Newline-delimited JSON RPC client for `<control_dir>/ctl.sock`."""
@@ -2726,7 +2747,8 @@ class ReplayDaemonClient:
             raise ReplayDaemonError("Non-object JSON response from replay daemon")
         if not resp.get("ok"):
             raise ReplayDaemonError(
-                str(resp.get("error") or "Replay daemon command failed")
+                str(resp.get("error") or "Replay daemon command failed"),
+                server_rejected=True,
             )
         return resp
 
@@ -2782,6 +2804,7 @@ class ReplayDaemonManager:
         self.launch_mode: str = "none"
         self.audio_mode: str = "none"
         self.recording_active: bool = False
+        self._watcher_lock_fd: int | None = None
         self._consecutive_failures: int = 0
         self._backoff_until: float = 0.0
 
@@ -2810,15 +2833,39 @@ class ReplayDaemonManager:
             pass
         return d
 
+    @staticmethod
+    def _acquire_watcher_lock(control_dir: Path) -> int:
+        """Hold an exclusive O_CLOEXEC flock so the daemon exits promptly if this watcher crashes."""
+        lock_path = control_dir / "watcher.lock"
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except OSError:
+            os.close(fd)
+            raise
+
+    @staticmethod
+    def _close_fd_quiet(fd: int | None) -> None:
+        if fd is None:
+            return
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
     def _cleanup_dead_state(self) -> None:
         proc = self.proc
         ctrl = self.control_dir
+        lock_fd = self._watcher_lock_fd
         self.proc = None
         self.control_dir = None
         self.sock_path = None
+        self._watcher_lock_fd = None
         self.recording_active = False
         self.launch_mode = "none"
         self.audio_mode = "none"
+        self._close_fd_quiet(lock_fd)
         if proc is not None:
             MacAudioVideoRecorder._reap_proc(proc, timeout=1.0)
         if ctrl is not None:
@@ -2835,10 +2882,12 @@ class ReplayDaemonManager:
         self,
         proc: subprocess.Popen[bytes] | LaunchServicesProcess,
         control_dir: Path,
+        watcher_lock_fd: int | None,
         reason: str,
         *,
         wait_if_unseen: bool = True,
     ) -> bool:
+        self._close_fd_quiet(watcher_lock_fd)
         if isinstance(proc, LaunchServicesProcess):
             proc.request_cancel()
             MacAudioVideoRecorder._interrupt(proc)
@@ -2855,10 +2904,40 @@ class ReplayDaemonManager:
         shutil.rmtree(control_dir, ignore_errors=True)
         return self._record_start_failure(f"{reason} (rc={rc}, {err})")
 
-    def _start_daemon_app(self, app_bundle: Path, control_dir: Path) -> bool:
-        status_dir = Path(tempfile.mkdtemp(prefix="skydive-capture-rb-"))
-        handle = LaunchServicesProcess(app_bundle, status_dir)
-        handle.arm()
+    def _activate_daemon(
+        self,
+        proc: subprocess.Popen[bytes] | LaunchServicesProcess,
+        control_dir: Path,
+        sock_path: Path,
+        watcher_lock_fd: int,
+        launch_mode: str,
+        audio_mode: str,
+    ) -> bool:
+        self.proc = proc
+        self.control_dir = control_dir
+        self.sock_path = sock_path
+        self._watcher_lock_fd = watcher_lock_fd
+        self.launch_mode = launch_mode
+        self.audio_mode = audio_mode
+        self.recording_active = False
+        self._consecutive_failures = 0
+        self._backoff_until = 0.0
+        log(
+            f"REPLAY DAEMON READY pid={proc.pid} launch={launch_mode} "
+            f"audio={audio_mode} pre_roll={self.pre_roll:g}s sock={sock_path}"
+        )
+        return True
+
+    def _verify_control_socket(self, control_dir: Path) -> Path:
+        sock_path = control_dir / "ctl.sock"
+        if not sock_path.exists():
+            raise ReplayDaemonError(f"missing control socket {sock_path}")
+        ReplayDaemonClient(sock_path).ping(timeout=3.0)
+        return sock_path
+
+    def _start_daemon_app(
+        self, app_bundle: Path, control_dir: Path, watcher_lock_fd: int
+    ) -> bool:
         daemon_args = build_native_replay_daemon_args(
             control_dir,
             self.display,
@@ -2867,61 +2946,27 @@ class ReplayDaemonManager:
             with_mic=self.with_mic,
             show_clicks=self.show_clicks,
         )
-        open_cmd = build_launchservices_open_cmd(app_bundle, daemon_args, status_dir)
-        try:
-            launched = subprocess.run(
-                open_cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=NATIVE_START_TIMEOUT,
-            )
-        except OSError as exc:
+        handle, launch_err, wait_if_unseen = _launch_launchservices_handle(
+            app_bundle, daemon_args, prefix="skydive-capture-rb-"
+        )
+        if launch_err is not None:
             return self._abort_daemon_start(
-                handle,
-                control_dir,
-                f"failed to launch {app_bundle.name} via open ({exc})",
-                wait_if_unseen=False,
-            )
-        except subprocess.SubprocessError as exc:
-            return self._abort_daemon_start(
-                handle,
-                control_dir,
-                f"failed to launch {app_bundle.name} via open ({exc})",
-                wait_if_unseen=True,
-            )
-        if launched.returncode != 0:
-            open_err = (launched.stderr or b"").decode("utf-8", "replace").strip()
-            return self._abort_daemon_start(
-                handle,
-                control_dir,
-                f"open failed for {app_bundle.name} (open_rc={launched.returncode}, {open_err})",
-                wait_if_unseen=True,
+                handle, control_dir, watcher_lock_fd, launch_err, wait_if_unseen=wait_if_unseen
             )
         try:
             mode = handle.wait_ready(timeout=NATIVE_START_TIMEOUT)
-            sock_path = control_dir / "ctl.sock"
-            if not sock_path.exists():
-                raise ReplayDaemonError(f"missing control socket {sock_path}")
-            ReplayDaemonClient(sock_path).ping(timeout=3.0)
+            sock_path = self._verify_control_socket(control_dir)
         except (OSError, ValueError, ReplayDaemonError) as exc:
-            return self._abort_daemon_start(handle, control_dir, str(exc), wait_if_unseen=True)
-
-        self.proc = handle
-        self.control_dir = control_dir
-        self.sock_path = sock_path
-        self.launch_mode = "launchservices"
-        self.audio_mode = mode
-        self.recording_active = False
-        self._consecutive_failures = 0
-        self._backoff_until = 0.0
-        log(
-            f"REPLAY DAEMON READY pid={handle.pid} launch=launchservices "
-            f"audio={mode} pre_roll={self.pre_roll:g}s sock={sock_path}"
+            return self._abort_daemon_start(
+                handle, control_dir, watcher_lock_fd, str(exc), wait_if_unseen=True
+            )
+        return self._activate_daemon(
+            handle, control_dir, sock_path, watcher_lock_fd, "launchservices", mode
         )
-        return True
 
-    def _start_daemon_direct(self, binary: Path, control_dir: Path) -> bool:
+    def _start_daemon_direct(
+        self, binary: Path, control_dir: Path, watcher_lock_fd: int
+    ) -> bool:
         daemon_args = build_native_replay_daemon_args(
             control_dir,
             self.display,
@@ -2938,30 +2983,17 @@ class ReplayDaemonManager:
                 stderr=subprocess.PIPE,
             )
         except OSError as exc:
+            self._close_fd_quiet(watcher_lock_fd)
             shutil.rmtree(control_dir, ignore_errors=True)
             return self._record_start_failure(f"failed to launch {binary} ({exc})")
         try:
             mode = _wait_native_ready(proc)
-            sock_path = control_dir / "ctl.sock"
-            if not sock_path.exists():
-                raise ReplayDaemonError(f"missing control socket {sock_path}")
-            ReplayDaemonClient(sock_path).ping(timeout=3.0)
+            sock_path = self._verify_control_socket(control_dir)
         except (OSError, ValueError, ReplayDaemonError) as exc:
-            return self._abort_daemon_start(proc, control_dir, str(exc))
-
-        self.proc = proc
-        self.control_dir = control_dir
-        self.sock_path = sock_path
-        self.launch_mode = "direct"
-        self.audio_mode = mode
-        self.recording_active = False
-        self._consecutive_failures = 0
-        self._backoff_until = 0.0
-        log(
-            f"REPLAY DAEMON READY pid={proc.pid} launch=direct "
-            f"audio={mode} pre_roll={self.pre_roll:g}s sock={sock_path}"
+            return self._abort_daemon_start(proc, control_dir, watcher_lock_fd, str(exc))
+        return self._activate_daemon(
+            proc, control_dir, sock_path, watcher_lock_fd, "direct", mode
         )
-        return True
 
     def ensure_started(self, *, force: bool = False) -> bool:
         if not self.enabled:
@@ -2977,14 +3009,37 @@ class ReplayDaemonManager:
         if target is None:
             return False
         control_dir = self._make_control_dir()
+        try:
+            watcher_lock_fd = self._acquire_watcher_lock(control_dir)
+        except OSError as exc:
+            shutil.rmtree(control_dir, ignore_errors=True)
+            return self._record_start_failure(f"failed locking watcher.lock ({exc})")
         if target.app_bundle is not None:
-            return self._start_daemon_app(target.app_bundle, control_dir)
-        return self._start_daemon_direct(target.executable, control_dir)
+            return self._start_daemon_app(target.app_bundle, control_dir, watcher_lock_fd)
+        return self._start_daemon_direct(target.executable, control_dir, watcher_lock_fd)
 
     def ping(self, *, timeout: float = 3.0) -> dict[str, Any]:
         if not self.is_running() or self.sock_path is None:
             raise ReplayDaemonError("Replay daemon is not running")
         return ReplayDaemonClient(self.sock_path).ping(timeout=timeout)
+
+    def reconcile_recording(self, *, timeout: float = 2.0) -> bool:
+        """Query the daemon via ping() to synchronize local `recording_active` state."""
+        if not self.is_running() or self.sock_path is None:
+            if self.proc is not None:
+                self._cleanup_dead_state()
+            else:
+                self.recording_active = False
+            return False
+        try:
+            resp = ReplayDaemonClient(self.sock_path).ping(timeout=timeout)
+            self.recording_active = bool(resp.get("recording"))
+            return self.recording_active
+        except ReplayDaemonError:
+            if not self.is_running():
+                self._cleanup_dead_state()
+                return False
+            return self.recording_active
 
     def start_clip(
         self,
@@ -3003,11 +3058,40 @@ class ReplayDaemonManager:
             self.recording_active = True
             return resp
         except ReplayDaemonError as first_exc:
-            # If the daemon crashed in standby, restart once cleanly and retry.
+            # Ambiguous socket/EOF/timeout failure: reconcile via ping() first so we never
+            # misclassify an already-started native clip or trigger a duplicate fallback.
+            if not first_exc.server_rejected and self.is_running():
+                try:
+                    status = ReplayDaemonClient(self.sock_path).ping(timeout=2.0)
+                    if status.get("recording"):
+                        active_out = status.get("active_output")
+                        if active_out == str(video_path) or (
+                            active_out is None and os.path.lexists(video_path)
+                        ):
+                            self.recording_active = True
+                            log(
+                                f"WARN start_clip reply lost ({first_exc}), "
+                                f"but ping confirmed clip active for {video_path.name}"
+                            )
+                            return {
+                                "ok": True,
+                                "pre_roll_actual_sec": 0.0,
+                                "video_frames_flushed": 0,
+                                "reconciled": True,
+                            }
+                        self.recording_active = True
+                        raise first_exc
+                except ReplayDaemonError:
+                    pass
+
             if self.is_running():
                 raise
             log(f"WARN replay daemon lost before start_clip ({first_exc}); restarting once")
             self._cleanup_dead_state()
+            if os.path.lexists(video_path):
+                raise ReplayDaemonError(
+                    f"Replay daemon exited after creating {video_path.name}: {first_exc}"
+                ) from first_exc
             if not self.ensure_started(force=True) or self.sock_path is None:
                 raise ReplayDaemonError(f"Replay daemon restart failed: {first_exc}") from first_exc
             resp = ReplayDaemonClient(self.sock_path).start_clip(
@@ -3017,24 +3101,32 @@ class ReplayDaemonManager:
             return resp
 
     def stop_clip(self) -> dict[str, Any]:
+        if self.sock_path is None or not self.sock_path.exists():
+            if not self.is_running():
+                self.recording_active = False
+            raise ReplayDaemonError("Replay daemon socket missing on stop_clip")
         try:
-            if self.sock_path is None or not self.sock_path.exists():
-                raise ReplayDaemonError("Replay daemon socket missing on stop_clip")
-            return ReplayDaemonClient(self.sock_path).stop_clip(timeout=15.0)
-        finally:
+            resp = ReplayDaemonClient(self.sock_path).stop_clip(timeout=15.0)
             self.recording_active = False
+            return resp
+        except ReplayDaemonError:
+            self.reconcile_recording(timeout=2.0)
+            raise
 
     def shutdown(self) -> None:
         proc = self.proc
         ctrl = self.control_dir
         sock = self.sock_path
+        lock_fd = self._watcher_lock_fd
         self.proc = None
         self.control_dir = None
         self.sock_path = None
+        self._watcher_lock_fd = None
         self.recording_active = False
         self.launch_mode = "none"
         self.audio_mode = "none"
         if proc is None:
+            self._close_fd_quiet(lock_fd)
             if ctrl is not None:
                 shutil.rmtree(ctrl, ignore_errors=True)
             return
@@ -3048,6 +3140,7 @@ class ReplayDaemonManager:
         elif proc.poll() is None:
             MacAudioVideoRecorder._interrupt(proc)
 
+        self._close_fd_quiet(lock_fd)
         rc, err, exited = MacAudioVideoRecorder._reap_proc(proc, timeout=8.0)
         if not exited:
             log(f"WARN replay daemon pid={proc.pid} did not exit cleanly after SIGKILL")
@@ -3070,6 +3163,7 @@ class ReplayClipRecorder:
         *,
         pre_roll_sec: float = DEFAULT_PRE_ROLL_SEC,
         compression_config: CompressionConfig | None = None,
+        now_mono: float | None = None,
     ) -> None:
         self.daemon = daemon
         self.bundle_dir = bundle_dir
@@ -3094,8 +3188,10 @@ class ReplayClipRecorder:
         self.native_packets: dict[str, int] = {}
         self.pre_roll_actual_sec: float = 0.0
         self.video_frames_flushed: int = 0
+        self.clip_origin_host_ns: int | None = None
         self.clip_frames: int = 0
         self.clip_duration_sec: float = 0.0
+        self._last_reconcile_mono: float | None = now_mono
 
     @property
     def pid(self) -> int | None:
@@ -3110,6 +3206,18 @@ class ReplayClipRecorder:
         try:
             resp = self.daemon.start_clip(self.video_path, pre_roll_sec=self.pre_roll_sec)
         except ReplayDaemonError as exc:
+            if os.path.lexists(self.video_path):
+                try:
+                    existing_size = self.video_path.stat().st_size
+                except OSError:
+                    existing_size = 0
+                if existing_size > 0 or self.daemon.recording_active:
+                    log(
+                        f"ERROR replay daemon start_clip failed ({exc}) with existing "
+                        f"{self.video_path.name} ({existing_size} B); preserving file and skipping fallback"
+                    )
+                    raise
+                _unlink_quiet(self.video_path)
             log(f"WARN replay daemon start_clip failed ({exc}); falling back to single-shot capture")
             fb = MacAudioVideoRecorder(
                 bundle_dir=self.bundle_dir,
@@ -3131,11 +3239,29 @@ class ReplayClipRecorder:
         self.audio_mode = self.daemon.audio_mode
         self.pre_roll_actual_sec = float(resp.get("pre_roll_actual_sec") or 0.0)
         self.video_frames_flushed = int(resp.get("video_frames_flushed") or 0)
+        raw_origin = resp.get("clip_origin_host_ns")
+        self.clip_origin_host_ns = int(raw_origin) if isinstance(raw_origin, int) else None
+        if self._last_reconcile_mono is None:
+            self._last_reconcile_mono = time.monotonic()
 
     def is_alive(self) -> bool:
         if self._fallback is not None:
             return self._fallback.is_alive()
         return self.daemon.is_running() and self.daemon.recording_active
+
+    def reconcile_alive(self, *, now_mono: float | None = None, interval: float = 2.0) -> bool:
+        if self._fallback is not None:
+            return self._fallback.is_alive()
+        if not (self.daemon.is_running() and self.daemon.recording_active):
+            return False
+        now_m = time.monotonic() if now_mono is None else now_mono
+        if self._last_reconcile_mono is None:
+            self._last_reconcile_mono = now_m
+            return True
+        if (now_m - self._last_reconcile_mono) >= interval:
+            self._last_reconcile_mono = now_m
+            return self.daemon.reconcile_recording(timeout=2.0)
+        return True
 
     def stop(self) -> tuple[int | None, str, bool]:
         if self._fallback is not None:
@@ -3162,14 +3288,9 @@ class ReplayClipRecorder:
         except ReplayDaemonError as exc:
             err_text = str(exc)
 
-        mic = self.native_packets.get("mic_packets", self.audio_mode.startswith("native_mic"))
-        system = self.native_packets.get("system_packets", "system_audio" in self.audio_mode)
-        if not self.with_mic:
-            self.audio_mode = "none"
-        elif mic:
-            self.audio_mode = "native_mic+system_audio" if system else "native_mic_only"
-        else:
-            self.audio_mode = "native_system_audio" if system else "none"
+        self.audio_mode = _resolve_native_audio_mode(
+            self.with_mic, self.audio_mode, self.native_packets
+        )
         self.mic_lead_ms = 0 if self.audio_mode.startswith("native_mic") else None
 
         try:
@@ -3201,6 +3322,7 @@ class ReplayClipRecorder:
             "replay_buffer": True,
             "pre_roll_requested_sec": self.pre_roll_sec,
             "pre_roll_actual_sec": self.pre_roll_actual_sec,
+            "clip_origin_host_ns": self.clip_origin_host_ns,
             "video_frames_flushed": self.video_frames_flushed,
             "clip_frames": self.clip_frames,
             "clip_duration_sec": self.clip_duration_sec,
@@ -3236,7 +3358,6 @@ class CopilotRecordingSession:
         replay_daemon: ReplayDaemonManager | None = None,
         pre_roll_sec: float = DEFAULT_PRE_ROLL_SEC,
         drop_empty_noise: bool = True,
-        voice_active: bool = False,
         now_mono: float | None = None,
     ) -> None:
         self.sid = sid or "copilot"
@@ -3253,15 +3374,15 @@ class CopilotRecordingSession:
         trigger_event = trigger_source.split(":", 1)[-1]
         self.started_epoch = time.time()
         self.last_activity_mono = now_m
+        self.last_relevant_activity_mono = now_m
         self.triggered_by_speech_only = trigger_event in COPILOT_SPEECH_START_EVENTS
         self.speech_active = self.triggered_by_speech_only
-        self.turn_active = not self.triggered_by_speech_only
+        self.turn_active = trigger_event in ("turn.start", "user.input", "tool.call", "assistant.first_token")
         self.has_real_interaction = trigger_event in COPILOT_REAL_INTERACTION_EVENTS
+        self.has_speech_evidence = trigger_event in COPILOT_PRESERVE_SPEECH_EVENTS
         self.vad_rejected = False
         self.last_turn_end_mono: float = 0.0
         self.last_quiet_mono: float = 0.0
-        self.voice_active = voice_active
-        self.discarded_noise = False
 
         safe_sid = "".join(ch for ch in self.sid if ch.isalnum() or ch in ("-", "_"))[:16] or "copilot"
         self.slug = f"copilot-auto-{safe_sid}-{ts_slug()}"
@@ -3282,6 +3403,7 @@ class CopilotRecordingSession:
                 with_mic=self.with_mic,
                 show_clicks=self.show_clicks,
                 pre_roll_sec=pre_roll_sec,
+                now_mono=now_m,
             )
         else:
             self.recorder = MacAudioVideoRecorder(
@@ -3326,15 +3448,20 @@ class CopilotRecordingSession:
         now_m = time.monotonic() if now_mono is None else now_mono
         if name in COPILOT_ACTIVITY_EVENTS:
             self.last_activity_mono = now_m
+            if name not in COPILOT_VAD_REJECT_EVENTS:
+                self.last_relevant_activity_mono = now_m
         if name in COPILOT_REAL_INTERACTION_EVENTS:
             self.has_real_interaction = True
             self.vad_rejected = False
+        if name in COPILOT_PRESERVE_SPEECH_EVENTS:
+            self.has_speech_evidence = True
+            self.vad_rejected = False
 
-        if name == "voice_session_started":
-            self.voice_active = True
-        elif name == "voice_session_stopped":
-            self.voice_active = False
+        # Utterance lifetime (`speech_active`) and turn lifetime (`turn_active`) are tracked
+        # strictly independently so barge-in speech before the prior `turn.end` is never cut short.
+        if name in ("voice_session_stopped", "session.end"):
             self.speech_active = False
+            self.last_activity_mono = now_m
             if not self.turn_active:
                 self.last_turn_end_mono = now_m
                 self.last_quiet_mono = now_m
@@ -3347,6 +3474,7 @@ class CopilotRecordingSession:
             if (
                 name in COPILOT_VAD_REJECT_EVENTS
                 and not self.has_real_interaction
+                and not self.has_speech_evidence
                 and not self.turn_active
             ):
                 self.vad_rejected = True
@@ -3354,24 +3482,30 @@ class CopilotRecordingSession:
                 self.last_quiet_mono = now_m
         elif name in ("turn.start", "user.input"):
             self.turn_active = True
-            self.speech_active = False
             self.vad_rejected = False
             self.last_turn_end_mono = 0.0
             self.last_quiet_mono = 0.0
         elif name == "turn.end":
             self.turn_active = False
-            self.speech_active = False
             self.last_turn_end_mono = now_m
-            self.last_quiet_mono = now_m
+            if not self.speech_active:
+                self.last_quiet_mono = now_m
 
     def should_discard_empty_noise(self) -> bool:
         return (
             self.drop_empty_noise
             and self.triggered_by_speech_only
+            and self.vad_rejected
             and not self.has_real_interaction
+            and not self.has_speech_evidence
         )
 
     def is_alive(self) -> bool:
+        return self.recorder.is_alive()
+
+    def reconcile_alive(self, *, now_mono: float | None = None, interval: float = 2.0) -> bool:
+        if isinstance(self.recorder, ReplayClipRecorder):
+            return self.recorder.reconcile_alive(now_mono=now_mono, interval=interval)
         return self.recorder.is_alive()
 
     def _copy_matching_frames(self) -> list[str]:
@@ -3427,13 +3561,14 @@ class CopilotRecordingSession:
                     continue
         return copied
 
-    def stop(self, reason: str) -> None:
+    def stop(self, reason: str, *, after_recorder_stop: Any = None) -> None:
         ended_epoch = time.time()
         duration = max(0.0, ended_epoch - self.started_epoch)
         rec_rc, err_text, audio_mux_ok = self.recorder.stop()
+        if after_recorder_stop is not None:
+            after_recorder_stop(self)
 
         if self.should_discard_empty_noise():
-            self.discarded_noise = True
             shutil.rmtree(self.bundle_dir, ignore_errors=True)
             log(
                 f"COPILOT NOISE CLIP DISCARDED sid={self.sid} dur={duration:.1f}s "
@@ -3549,6 +3684,7 @@ class CopilotAutoRecordController:
         drop_empty_noise: bool = True,
         process_check_fn: Any = None,
         session_factory: Any = None,
+        poll_events_fn: Any = None,
     ) -> None:
         self.out_root = out_root
         self.telemetry_dir = telemetry_dir
@@ -3561,6 +3697,7 @@ class CopilotAutoRecordController:
         self.idle_timeout = idle_timeout
         self.pre_roll_sec = pre_roll_sec
         self.replay_daemon = replay_daemon
+        self.replay_buffer_enabled = replay_daemon is not None and replay_daemon.enabled
         self.drop_empty_noise = drop_empty_noise
         self._process_check_fn = (
             process_check_fn if process_check_fn is not None else _copilot_skydive_running
@@ -3568,6 +3705,7 @@ class CopilotAutoRecordController:
         self._session_factory = (
             session_factory if session_factory is not None else CopilotRecordingSession
         )
+        self._poll_events_fn = poll_events_fn
 
         self.active_session: CopilotRecordingSession | None = None
         self.voice_active: bool = False
@@ -3575,8 +3713,8 @@ class CopilotAutoRecordController:
 
     def warm_if_already_in_voice(self, watcher: CopilotTelemetryWatcher) -> None:
         if (
-            self.replay_daemon is not None
-            and self.replay_daemon.enabled
+            self.replay_buffer_enabled
+            and self.replay_daemon is not None
             and self._process_check_fn()
             and watcher.detect_active_voice_session()
         ):
@@ -3591,6 +3729,55 @@ class CopilotAutoRecordController:
         ):
             self.replay_daemon.shutdown()
 
+    def _start_session(
+        self,
+        sid: str,
+        name: str,
+        raw_line: str,
+        evt: dict[str, Any],
+        now_m: float,
+    ) -> None:
+        daemon_for_clip: ReplayDaemonManager | None = None
+        if (
+            self.replay_buffer_enabled
+            and self.replay_daemon is not None
+            and (self.voice_active or self.replay_daemon.is_running())
+        ):
+            daemon_for_clip = self.replay_daemon
+        session = self._session_factory(
+            sid=sid,
+            out_root=self.out_root,
+            telemetry_dir=self.telemetry_dir,
+            display=self.display,
+            with_mic=self.with_mic,
+            show_clicks=self.show_clicks,
+            notify_enabled=self.notify_enabled,
+            trigger_source=f"copilot_telemetry:{name}",
+            replay_daemon=daemon_for_clip,
+            pre_roll_sec=self.pre_roll_sec,
+            drop_empty_noise=self.drop_empty_noise,
+            now_mono=now_m,
+        )
+        try:
+            session.start()
+        except Exception as exc:
+            has_video = False
+            try:
+                has_video = session.video_path.is_file() and session.video_path.stat().st_size > 0
+            except OSError:
+                has_video = False
+            if has_video:
+                log(
+                    f"ERROR failed to start Copilot session [{name}] ({exc}); "
+                    f"preserving existing native clip under {session.bundle_dir}"
+                )
+            else:
+                shutil.rmtree(session.bundle_dir, ignore_errors=True)
+                log(f"ERROR failed to start Copilot session [{name}] ({exc}); cleaned empty bundle")
+            return
+        session.record_event(raw_line, evt, now_mono=now_m)
+        self.active_session = session
+
     def handle_event(
         self,
         raw_line: str,
@@ -3603,19 +3790,37 @@ class CopilotAutoRecordController:
         name = str(evt.get("name") or "")
         sid = str(evt.get("sid") or "copilot")
 
-        if name == "voice_session_started":
-            self.voice_active = True
-            if (
-                self.replay_daemon is not None
-                and self.replay_daemon.enabled
-                and not chatgpt_recording_active
-            ):
-                self.replay_daemon.ensure_started()
+        if name == "session.start":
             if self.active_session is not None:
                 self.active_session.record_event(raw_line, evt, now_mono=now_m)
+            elif self.voice_active:
+                self.voice_active = False
+                if self.replay_daemon is not None and self.replay_daemon.is_running():
+                    self.replay_daemon.shutdown()
             return
 
-        if name == "voice_session_stopped":
+        if name == "voice_session_started":
+            self.voice_active = True
+            if self.replay_buffer_enabled and self.replay_daemon is not None:
+                if not chatgpt_recording_active:
+                    self.replay_daemon.ensure_started()
+                if self.active_session is not None:
+                    self.active_session.record_event(raw_line, evt, now_mono=now_m)
+                return
+            # Legacy --no-replay-buffer mode: start single-shot capture immediately so utterance
+            # openings are never clipped by cold recorder startup.
+            if self.active_session is not None:
+                self.active_session.record_event(raw_line, evt, now_mono=now_m)
+            elif chatgpt_recording_active:
+                log(
+                    "WARN CopilotSkydive triggered while ChatGPT Skydive recording is active; "
+                    "skipping overlapping screencapture"
+                )
+            else:
+                self._start_session(sid, name, raw_line, evt, now_m)
+            return
+
+        if name in ("voice_session_stopped", "session.end"):
             self.voice_active = False
             if self.active_session is not None:
                 self.active_session.record_event(raw_line, evt, now_mono=now_m)
@@ -3634,42 +3839,42 @@ class CopilotAutoRecordController:
                 return
             if name in COPILOT_SPEECH_START_EVENTS:
                 self.voice_active = True
-            daemon_for_clip: ReplayDaemonManager | None = None
-            if (
-                self.replay_daemon is not None
-                and self.replay_daemon.enabled
-                and (self.voice_active or self.replay_daemon.is_running())
-            ):
-                daemon_for_clip = self.replay_daemon
-            session = self._session_factory(
-                sid=sid,
-                out_root=self.out_root,
-                telemetry_dir=self.telemetry_dir,
-                display=self.display,
-                with_mic=self.with_mic,
-                show_clicks=self.show_clicks,
-                notify_enabled=self.notify_enabled,
-                trigger_source=f"copilot_telemetry:{name}",
-                replay_daemon=daemon_for_clip,
-                pre_roll_sec=self.pre_roll_sec,
-                drop_empty_noise=self.drop_empty_noise,
-                voice_active=self.voice_active,
-                now_mono=now_m,
-            )
-            session.start()
-            session.record_event(raw_line, evt, now_mono=now_m)
-            self.active_session = session
+            self._start_session(sid, name, raw_line, evt, now_m)
         else:
             self.active_session.record_event(raw_line, evt, now_mono=now_m)
 
-    def _finish_active_session(self, reason: str) -> None:
+    def _finish_active_session(self, reason: str, *, now_mono: float | None = None) -> None:
         session = self.active_session
         if session is None:
             return
         self.active_session = None
-        session.stop(reason=reason)
+        mid_stop_events: list[tuple[str, dict[str, Any]]] = []
+
+        def _drain_mid_stop(closing: CopilotRecordingSession) -> None:
+            if self._poll_events_fn is None:
+                return
+            try:
+                polled = self._poll_events_fn()
+            except Exception:
+                return
+            for _path, raw_line, evt in polled:
+                mid_stop_events.append((raw_line, evt))
+                ev_name = str(evt.get("name") or "")
+                if (
+                    ev_name in COPILOT_REAL_INTERACTION_EVENTS
+                    or ev_name in COPILOT_PRESERVE_SPEECH_EVENTS
+                ):
+                    closing.record_event(raw_line, evt, now_mono=now_mono)
+
+        session.stop(reason=reason, after_recorder_stop=_drain_mid_stop)
+
+        if reason != "daemon_shutdown":
+            for raw_line, evt in mid_stop_events:
+                self.handle_event(raw_line, evt, now_mono=now_mono)
+
         if (
-            not self.voice_active
+            self.active_session is None
+            and not self.voice_active
             and self.replay_daemon is not None
             and self.replay_daemon.is_running()
         ):
@@ -3679,44 +3884,59 @@ class CopilotAutoRecordController:
         now_m = time.monotonic() if now_mono is None else now_mono
         session = self.active_session
         if session is not None:
-            if not session.is_alive():
-                self._finish_active_session("recorder_exited_early")
+            if not session.reconcile_alive(now_mono=now_m):
+                self._finish_active_session("recorder_exited_early", now_mono=now_m)
                 return
 
-            if session.vad_rejected and not session.has_real_interaction:
-                quiet_grace = min(self.stop_grace, 2.0)
-            elif self.voice_active:
-                quiet_grace = self.voice_stop_grace
-            else:
-                quiet_grace = self.stop_grace
-
-            quiet_done = (
-                not session.turn_active
-                and not session.speech_active
-                and session.last_quiet_mono > 0
-                and (now_m - session.last_quiet_mono) >= quiet_grace
-            )
-            if quiet_done:
-                if session.vad_rejected and not session.has_real_interaction:
-                    reason = "vad_rejected"
+            # Legacy single-shot mode keeps recording continuously while voice stays active.
+            if self.replay_buffer_enabled or not self.voice_active:
+                is_pure_vad_reject = (
+                    session.vad_rejected
+                    and not session.has_real_interaction
+                    and not session.has_speech_evidence
+                )
+                if is_pure_vad_reject:
+                    quiet_grace = min(self.stop_grace, 2.0)
                 elif self.voice_active:
-                    reason = "voice_idle_slice"
-                elif session.last_turn_end_mono > 0:
-                    reason = "turn_ended"
+                    quiet_grace = self.voice_stop_grace
                 else:
-                    reason = "voice_session_stopped"
-                self._finish_active_session(reason)
-                return
+                    quiet_grace = self.stop_grace
+
+                quiet_since = max(session.last_quiet_mono, session.last_relevant_activity_mono)
+                quiet_done = (
+                    not session.turn_active
+                    and not session.speech_active
+                    and session.last_quiet_mono > 0
+                    and (now_m - quiet_since) >= quiet_grace
+                )
+                if quiet_done:
+                    if is_pure_vad_reject:
+                        reason = "vad_rejected"
+                    elif self.voice_active:
+                        reason = "voice_idle_slice"
+                    elif session.last_turn_end_mono > 0:
+                        reason = "turn_ended"
+                    else:
+                        reason = "voice_session_stopped"
+                    self._finish_active_session(reason, now_mono=now_m)
+                    return
 
             c_idle = now_m - session.last_activity_mono
             if c_idle >= max(self.idle_timeout, 15.0):
                 if not self._process_check_fn():
                     self.voice_active = False
-                    self._finish_active_session("copilot_process_exited")
-                elif not session.turn_active and not session.speech_active:
-                    self._finish_active_session("session_idle")
-                elif c_idle >= max(self.idle_timeout * 6.0, 45.0):
-                    self._finish_active_session("session_idle")
+                    self._finish_active_session("copilot_process_exited", now_mono=now_m)
+                elif (
+                    (self.replay_buffer_enabled or not self.voice_active)
+                    and not session.turn_active
+                    and not session.speech_active
+                ):
+                    self._finish_active_session("session_idle", now_mono=now_m)
+                elif (
+                    (self.replay_buffer_enabled or not self.voice_active)
+                    and c_idle >= max(self.idle_timeout * 6.0, 45.0)
+                ):
+                    self._finish_active_session("session_idle", now_mono=now_m)
             return
 
         # Standby daemon supervision: never leave menu-bar capture icon lit when idle/exited.
@@ -3731,12 +3951,14 @@ class CopilotAutoRecordController:
                     self.replay_daemon.shutdown()
 
     def shutdown(self) -> None:
-        if self.active_session is not None:
-            session = self.active_session
-            self.active_session = None
-            session.stop(reason="daemon_shutdown")
-        if self.replay_daemon is not None:
-            self.replay_daemon.shutdown()
+        try:
+            if self.active_session is not None:
+                session = self.active_session
+                self.active_session = None
+                session.stop(reason="daemon_shutdown")
+        finally:
+            if self.replay_daemon is not None:
+                self.replay_daemon.shutdown()
 
 
 class MediaTriggerMonitor:
@@ -4141,6 +4363,7 @@ def run_watcher(args: argparse.Namespace) -> int:
             pre_roll_sec=pre_roll,
             replay_daemon=replay_daemon,
             drop_empty_noise=args.drop_empty_noise,
+            poll_events_fn=copilot_watcher.poll_new_events if copilot_watcher is not None else None,
         )
 
     log(f"Watching ChatGPT Skydive DB: {db_path or '(not found yet, will keep checking)'}")

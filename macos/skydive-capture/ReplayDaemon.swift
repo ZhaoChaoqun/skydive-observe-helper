@@ -141,8 +141,10 @@ final class ClipWriter {
     private let writer: AVAssetWriter
     private let videoInput: AVAssetWriterInput
     private let audioInput: AVAssetWriterInput?
-    private let reorderSamples = Int64(AudioTimeline.rate * 35 / 100) // 350 ms Bluetooth/SCStream jitter window
-    private let stopAudioSettleSec = 0.15
+
+    var originHostNS: Int64 {
+        Int64((originPTS.seconds * 1_000_000_000.0).rounded())
+    }
 
     private var pendingVideo: [CMSampleBuffer] = []
     private var lastVideoPTS: CMTime
@@ -248,11 +250,16 @@ final class ClipWriter {
         }
         writer.startSession(atSourceTime: .zero)
 
-        for frame in flushedFrames {
-            let retimed = try SampleBufferRetime.retime(frame.payload, originPTS: originPTS)
-            pendingVideo.append(retimed)
-            lastVideoPTS = frame.pts
-            lastRelVideoPTS = CMSampleBufferGetPresentationTimeStamp(retimed)
+        do {
+            for frame in flushedFrames {
+                let retimed = try SampleBufferRetime.retime(frame.payload, originPTS: originPTS)
+                pendingVideo.append(retimed)
+                lastVideoPTS = frame.pts
+                lastRelVideoPTS = CMSampleBufferGetPresentationTimeStamp(retimed)
+            }
+        } catch {
+            writer.cancelWriting()
+            throw error
         }
         drainVideo()
     }
@@ -294,18 +301,20 @@ final class ClipWriter {
         if failed { return true }
 
         if let audioInput {
-            let targetEnd: Int64
-            if let stopAt = stopRequestedAt, let finalEnd = finalAudioEndSample {
-                let settled = (now - stopAt).seconds >= stopAudioSettleSec
-                targetEnd = settled ? finalEnd : max(audioCursor, nowSample - reorderSamples)
-            } else {
-                targetEnd = max(audioCursor, nowSample - reorderSamples)
-            }
+            let stopElapsed = stopRequestedAt.map { (now - $0).seconds }
+            let schedule = ClipAudioSchedule.target(
+                audioCursor: audioCursor,
+                nowSample: nowSample,
+                stopElapsedSec: stopElapsed,
+                finalAudioEndSample: finalAudioEndSample
+            )
+            let targetEnd = schedule.targetEnd
+            let flushingFinalTail = schedule.flushingFinalTail
 
             while audioCursor < targetEnd && audioInput.isReadyForMoreMediaData {
                 let remaining = Int(targetEnd - audioCursor)
                 let chunk = min(1024, remaining)
-                if chunk < 1024 && stopRequestedAt == nil { break }
+                if chunk < 1024 && !flushingFinalTail { break }
                 let samples = audioRing.read(from: audioCursor, count: chunk)
                 let relStart = Int(audioCursor - originSample)
                 do {
@@ -494,7 +503,7 @@ final class ReplayDaemon: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked
     private var now: CMTime { CMClockGetTime(CMClockGetHostTimeClock()) }
 
     private func start() {
-        if status?.isCancelled == true {
+        if status?.isCancelled == true || isWatcherDead() {
             handleFatalError(CaptureError("Replay daemon cancelled before startup"))
             return
         }
@@ -522,7 +531,7 @@ final class ReplayDaemon: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked
                     return
                 }
                 streamStarted = true
-                if status?.isCancelled == true {
+                if status?.isCancelled == true || isWatcherDead() {
                     beginShutdown(respond: nil)
                     return
                 }
@@ -643,9 +652,12 @@ final class ReplayDaemon: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked
         let current = now
         tickCount &+= 1
 
-        if !shuttingDown, tickCount % 10 == 0, status?.isCancelled == true {
-            beginShutdown(respond: nil)
-            return
+        if !shuttingDown, tickCount % 10 == 0 {
+            if status?.isCancelled == true || isWatcherDead() {
+                report("Watcher lock released or capture cancelled; shutting down replay daemon")
+                beginShutdown(respond: nil)
+                return
+            }
         }
 
         if !shuttingDown {
@@ -700,6 +712,7 @@ final class ReplayDaemon: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked
             } else {
                 report("Video stalled during clip; skipping \(gap - 1) ticks")
                 nextEncodeFrame = targetCount - 1
+                forceNextKeyframe = true
             }
         }
 
@@ -749,7 +762,7 @@ final class ReplayDaemon: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked
             let audioMode = configuration.capturesAudio
                 ? (totalPacketCounts[1] > 0 ? "native_mic+system_audio" : "native_system_audio")
                 : "none"
-            respond([
+            var pingReply: [String: Any] = [
                 "ok": true,
                 "recording": activeClip != nil || pendingStart != nil,
                 "buffered_video_frames": videoRing.count,
@@ -757,7 +770,11 @@ final class ReplayDaemon: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked
                 "audio_mode": audioMode,
                 "mic_packets_total": totalPacketCounts[1],
                 "system_packets_total": totalPacketCounts[0]
-            ])
+            ]
+            if let activePath = activeClip?.outputURL.path ?? pendingStart?.outputURL.path {
+                pingReply["active_output"] = activePath
+            }
+            respond(pingReply)
 
         case "start":
             if activeClip != nil || pendingStart != nil {
@@ -870,11 +887,27 @@ final class ReplayDaemon: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked
             respond([
                 "ok": true,
                 "pre_roll_actual_sec": round3(clip.preRollActualSec),
-                "video_frames_flushed": clip.videoFramesFlushed
+                "video_frames_flushed": clip.videoFramesFlushed,
+                "clip_origin_host_ns": clip.originHostNS
             ])
         } catch {
+            unlink(outputURL.path)
             respond(["ok": false, "error": "\(error)"])
         }
+    }
+
+    /// Probes `<control_dir>/watcher.lock` with a non-blocking exclusive flock.
+    /// If the lock file exists and becomes acquirable, the owning watcher process exited/crashed.
+    private func isWatcherDead() -> Bool {
+        let lockPath = controlDir.appendingPathComponent("watcher.lock").path
+        let fd = open(lockPath, O_RDWR | O_CLOEXEC)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+            _ = flock(fd, LOCK_UN)
+            return true
+        }
+        return false
     }
 
     private func finalizeActiveClip() {

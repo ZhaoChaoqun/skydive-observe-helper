@@ -2306,6 +2306,13 @@ sys.exit(0)
                 self.assertEqual(mgr.audio_mode, "native_mic+system_audio")
                 ctrl_dir_1 = mgr.control_dir
                 assert ctrl_dir_1 is not None
+                # Verify watcher.lock is exclusively locked by the manager (prevents orphan daemons).
+                wlock_fd = os.open(str(ctrl_dir_1 / "watcher.lock"), os.O_RDWR)
+                try:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(wlock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally:
+                    os.close(wlock_fd)
 
                 # Clip 1 via ReplayClipRecorder.
                 clip1_dir = root / "clip1"
@@ -2375,6 +2382,80 @@ sys.exit(0)
                 self.assertEqual(clip_rec.stop(), (0, "", False))
                 fb_stop.assert_called_once()
 
+    def test_stop_clip_timeout_reconcile_and_ambiguous_start_reconciliation(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sock_dir = Path(tempfile.mkdtemp(prefix="sd-rec-", dir="/tmp"))
+            self.addCleanup(shutil.rmtree, sock_dir, True)
+            sock_path = sock_dir / "ctl.sock"
+            sock_path.write_text("", encoding="utf-8")
+
+            mgr = self.mod.ReplayDaemonManager(
+                display=1, with_mic=True, show_clicks=False, pre_roll=3.0
+            )
+            fake_proc = mock.Mock()
+            fake_proc.poll.return_value = None
+            fake_proc.pid = 7777
+            mgr.proc = fake_proc
+            mgr.control_dir = sock_dir
+            mgr.sock_path = sock_path
+            mgr.launch_mode = "launchservices"
+            mgr.audio_mode = "native_mic+system_audio"
+            mgr.recording_active = True
+
+            # 1. stop_clip timeout when daemon ping still reports recording=True must NOT clear recording_active.
+            with mock.patch.object(
+                self.mod.ReplayDaemonClient,
+                "stop_clip",
+                side_effect=self.mod.ReplayDaemonError("timed out"),
+            ), mock.patch.object(
+                self.mod.ReplayDaemonClient,
+                "ping",
+                return_value={"ok": True, "recording": True},
+            ):
+                with self.assertRaises(self.mod.ReplayDaemonError):
+                    mgr.stop_clip()
+            self.assertTrue(mgr.recording_active)
+
+            # 2. Ambiguous start_clip (reply lost) reconciles via ping() when daemon already started output.
+            video = root / "reconciled.mov"
+            mgr.recording_active = False
+            with mock.patch.object(
+                self.mod.ReplayDaemonClient,
+                "start_clip",
+                side_effect=self.mod.ReplayDaemonError("closed without response", server_rejected=False),
+            ), mock.patch.object(
+                self.mod.ReplayDaemonClient,
+                "ping",
+                return_value={"ok": True, "recording": True, "active_output": str(video)},
+            ):
+                resp = mgr.start_clip(video, pre_roll_sec=3.0)
+            self.assertTrue(resp["ok"])
+            self.assertTrue(resp.get("reconciled"))
+            self.assertTrue(mgr.recording_active)
+
+            # 3. ReplayClipRecorder preserves existing non-empty native MOV instead of triggering FileExistsError fallback.
+            bundle2 = root / "preserve-native"
+            bundle2.mkdir()
+            video2 = bundle2 / "recording.mov"
+            rec2 = self.mod.ReplayClipRecorder(mgr, bundle2, video2, 1, True, False, pre_roll_sec=3.0)
+
+            def fail_after_writing(_path, *, pre_roll_sec=None):
+                video2.write_bytes(b"VALID-NATIVE-MOV")
+                raise self.mod.ReplayDaemonError("daemon died mid-start")
+
+            with mock.patch.object(mgr, "start_clip", side_effect=fail_after_writing), \
+                 mock.patch.object(self.mod.MacAudioVideoRecorder, "start") as fb_start:
+                with self.assertRaises(self.mod.ReplayDaemonError):
+                    rec2.start()
+                fb_start.assert_not_called()
+            self.assertEqual(video2.read_bytes(), b"VALID-NATIVE-MOV")
+
+            # Clean up mock handles without calling real kill/reap.
+            mgr.proc = None
+            mgr.control_dir = None
+            mgr.sock_path = None
+
 
 class CopilotZeroWasteReplayTriggerTests(unittest.TestCase):
     def setUp(self):
@@ -2393,6 +2474,8 @@ class CopilotZeroWasteReplayTriggerTests(unittest.TestCase):
                 self.start_calls: list[Path] = []
                 self.stop_calls = 0
                 self.shutdown_calls = 0
+                self.reconcile_calls = 0
+                self.server_recording = False
                 self._active_path: Path | None = None
 
             def is_running(self) -> bool:
@@ -2403,17 +2486,29 @@ class CopilotZeroWasteReplayTriggerTests(unittest.TestCase):
                 self.running = True
                 return True
 
+            def reconcile_recording(self, *, timeout: float = 2.0) -> bool:
+                self.reconcile_calls += 1
+                self.recording_active = self.running and self.server_recording
+                return self.recording_active
+
             def start_clip(self, video_path: Path, *, pre_roll_sec: float | None = None) -> dict:
                 if not self.running:
                     self.ensure_started()
                 self.recording_active = True
+                self.server_recording = True
                 self._active_path = video_path
                 self.start_calls.append(video_path)
-                return {"ok": True, "pre_roll_actual_sec": 2.95, "video_frames_flushed": 36}
+                return {
+                    "ok": True,
+                    "pre_roll_actual_sec": 2.95,
+                    "video_frames_flushed": 36,
+                    "clip_origin_host_ns": 123_456_789_000,
+                }
 
             def stop_clip(self) -> dict:
                 self.stop_calls += 1
                 self.recording_active = False
+                self.server_recording = False
                 if self._active_path is not None:
                     self._active_path.write_bytes(b"FAKE-HEVC-CLIP")
                     self._active_path = None
@@ -2429,6 +2524,7 @@ class CopilotZeroWasteReplayTriggerTests(unittest.TestCase):
                 self.shutdown_calls += 1
                 self.running = False
                 self.recording_active = False
+                self.server_recording = False
 
         return FakeReplayDaemon()
 
@@ -2512,6 +2608,7 @@ class CopilotZeroWasteReplayTriggerTests(unittest.TestCase):
                 ctrl.tick(now_mono=23.0)
                 self.assertIsNotNone(ctrl.active_session)
                 ctrl.handle_event(*self._ev("voice.speech_started"), now_mono=23.5)
+                ctrl.handle_event(*self._ev("voice.speech_stopped"), now_mono=24.5)
                 ctrl.handle_event(*self._ev("turn.start", turn=2, prompt="Add 2+2"), now_mono=25.0)
                 ctrl.handle_event(*self._ev("turn.end", turn=2), now_mono=27.0)
 
@@ -2528,6 +2625,7 @@ class CopilotZeroWasteReplayTriggerTests(unittest.TestCase):
 
                 # Interaction 2 -> starts Clip 2 from the SAME warm daemon!
                 ctrl.handle_event(*self._ev("voice.speech_started"), now_mono=160.0)
+                ctrl.handle_event(*self._ev("voice.speech_stopped"), now_mono=160.8)
                 ctrl.handle_event(*self._ev("turn.start", turn=3, prompt="Close calc"), now_mono=161.0)
                 ctrl.handle_event(*self._ev("turn.end", turn=3), now_mono=163.0)
                 ctrl.tick(now_mono=170.0)
@@ -2546,10 +2644,87 @@ class CopilotZeroWasteReplayTriggerTests(unittest.TestCase):
                 meta = json.loads((b / "summary.meta.json").read_text(encoding="utf-8"))
                 self.assertTrue(meta["replay_buffer"])
                 self.assertEqual(meta["pre_roll_actual_sec"], 2.95)
+                self.assertEqual(meta["clip_origin_host_ns"], 123_456_789_000)
                 self.assertEqual(meta["video_frames_flushed"], 36)
                 self.assertEqual((b / "recording.mov").read_bytes(), b"FAKE-HEVC-CLIP")
 
-    def test_false_alarm_speech_started_with_zero_turns_drops_empty_noise_clip(self):
+    def test_drop_empty_noise_only_on_explicit_vad_reject_and_never_deletes_real_speech(self):
+        with tempfile.TemporaryDirectory() as td:
+            out_root = Path(td) / "out"
+            out_root.mkdir()
+            daemon = self._make_fake_daemon()
+            mid_stop_queue: list[tuple[Path, str, dict]] = []
+            ctrl = self.mod.CopilotAutoRecordController(
+                out_root=out_root,
+                telemetry_dir=Path(td) / "telemetry",
+                display=1,
+                with_mic=True,
+                show_clicks=False,
+                notify_enabled=False,
+                stop_grace=2.5,
+                voice_stop_grace=6.0,
+                replay_daemon=daemon,
+                drop_empty_noise=True,
+                process_check_fn=lambda: True,
+                poll_events_fn=lambda: [mid_stop_queue.pop(0) for _ in range(len(mid_stop_queue))],
+            )
+
+            with mock.patch.object(self.mod, "generate_replay"):
+                ctrl.handle_event(*self._ev("voice_session_started"), now_mono=10.0)
+
+                # Case A: explicit VAD rejection with zero interaction/transcript -> discarded cleanly.
+                ctrl.handle_event(*self._ev("voice.speech_started"), now_mono=12.0)
+                self.assertIsNotNone(ctrl.active_session)
+                ctrl.handle_event(*self._ev("voice.speech_stopped"), now_mono=12.4)
+                ctrl.handle_event(*self._ev("vad.short_burst_discarded"), now_mono=12.5)
+                ctrl.tick(now_mono=14.6)
+                self.assertIsNone(ctrl.active_session)
+                self.assertEqual(daemon.stop_calls, 1)
+                self.assertEqual(list(out_root.iterdir()), [])
+
+                # Case B (P0 negative control): non-rejected speech with 0 turns MUST be preserved!
+                ctrl.handle_event(*self._ev("voice.speech_started"), now_mono=20.0)
+                ctrl.handle_event(*self._ev("voice.speech_stopped"), now_mono=20.5)
+                ctrl.tick(now_mono=27.0)
+                self.assertIsNone(ctrl.active_session)
+                self.assertEqual(len(list(out_root.iterdir())), 1)
+
+                # Case C (P0 negative control): voice.transcript_final / partial / asr_final / error
+                # MUST NEVER be deleted even if an empty-transcription event follows, AND relevant
+                # activity extends the quiet timer!
+                ctrl.handle_event(*self._ev("voice.speech_started"), now_mono=40.0)
+                ctrl.handle_event(*self._ev("voice.speech_stopped"), now_mono=41.0)
+                ctrl.handle_event(*self._ev("voice.transcript_final", text="hello"), now_mono=44.0)
+                ctrl.handle_event(*self._ev("transcription.empty_completed"), now_mono=44.2)
+                # At t=47.5: 6.5s past speech_stopped (41.0), but only 3.5s past transcript_final (44.0) -> still open!
+                ctrl.tick(now_mono=47.5)
+                self.assertIsNotNone(ctrl.active_session)
+                ctrl.tick(now_mono=50.5)
+                self.assertIsNone(ctrl.active_session)
+                self.assertEqual(len(list(out_root.iterdir())), 2)
+
+                # Case D (P0 negative control): turn.start arriving mid-stop_clip rescues clip from discard!
+                ctrl.handle_event(*self._ev("voice.speech_started"), now_mono=60.0)
+                ctrl.handle_event(*self._ev("voice.speech_stopped"), now_mono=60.3)
+                ctrl.handle_event(*self._ev("voice.vad_rejected"), now_mono=60.4)
+                raw_ts, ev_ts = self._ev("turn.start", turn=9, prompt="Late ASR rescue")
+                mid_stop_queue.append((Path("events.jsonl"), raw_ts, ev_ts))
+                ctrl.tick(now_mono=63.0)
+                # Rescued clip preserved on disk (count=3) AND late turn.start opened follow-up session!
+                self.assertEqual(len(list(out_root.iterdir())), 4)
+                self.assertIsNotNone(ctrl.active_session)
+                ctrl.handle_event(*self._ev("turn.end", turn=9), now_mono=65.0)
+                ctrl.tick(now_mono=72.0)
+                self.assertIsNone(ctrl.active_session)
+
+                # Case E: drop_empty_noise=False preserves even explicit VAD-rejected clips.
+                ctrl.drop_empty_noise = False
+                ctrl.handle_event(*self._ev("voice.speech_started"), now_mono=80.0)
+                ctrl.handle_event(*self._ev("voice.vad_rejected"), now_mono=80.3)
+                ctrl.tick(now_mono=82.5)
+                self.assertEqual(len(list(out_root.iterdir())), 5)
+
+    def test_barge_in_decouples_speech_active_from_turn_end(self):
         with tempfile.TemporaryDirectory() as td:
             out_root = Path(td) / "out"
             out_root.mkdir()
@@ -2564,37 +2739,79 @@ class CopilotZeroWasteReplayTriggerTests(unittest.TestCase):
                 stop_grace=2.5,
                 voice_stop_grace=6.0,
                 replay_daemon=daemon,
-                drop_empty_noise=True,
                 process_check_fn=lambda: True,
             )
 
-            ctrl.handle_event(*self._ev("voice_session_started"), now_mono=10.0)
-            # Case A: explicit VAD rejection -> drops promptly after 2.0s grace, 0 clips on disk.
-            ctrl.handle_event(*self._ev("voice.speech_started"), now_mono=12.0)
-            self.assertIsNotNone(ctrl.active_session)
-            ctrl.handle_event(*self._ev("voice.speech_stopped"), now_mono=12.4)
-            ctrl.handle_event(*self._ev("vad.short_burst_discarded"), now_mono=12.5)
-            ctrl.tick(now_mono=14.6)
-            self.assertIsNone(ctrl.active_session)
-            self.assertEqual(daemon.stop_calls, 1)
-            self.assertTrue(daemon.is_running())
-            self.assertEqual(list(out_root.iterdir()), [])
-
-            # Case B: voice.speech_started -> voice.speech_stopped with 0 turns -> drops after voice_stop_grace.
-            ctrl.handle_event(*self._ev("voice.speech_started"), now_mono=20.0)
-            ctrl.handle_event(*self._ev("voice.speech_stopped"), now_mono=20.5)
-            ctrl.tick(now_mono=27.0)
-            self.assertIsNone(ctrl.active_session)
-            self.assertEqual(daemon.stop_calls, 2)
-            self.assertEqual(list(out_root.iterdir()), [])
-
-            # Case C: with drop_empty_noise=False, false-alarm clip is preserved on disk.
-            ctrl.drop_empty_noise = False
             with mock.patch.object(self.mod, "generate_replay"):
-                ctrl.handle_event(*self._ev("voice.speech_started"), now_mono=30.0)
-                ctrl.handle_event(*self._ev("voice.vad_rejected"), now_mono=30.3)
-                ctrl.tick(now_mono=32.5)
-            self.assertEqual(len(list(out_root.iterdir())), 1)
+                ctrl.handle_event(*self._ev("voice_session_started"), now_mono=10.0)
+                ctrl.handle_event(*self._ev("turn.start", turn=1, prompt="Long task"), now_mono=12.0)
+                # User barges in while turn 1 is still active -> old turn.end arrives before user finishes speaking!
+                ctrl.handle_event(*self._ev("voice.speech_started"), now_mono=14.0)
+                ctrl.handle_event(*self._ev("turn.end", turn=1), now_mono=14.5)
+                assert ctrl.active_session is not None
+                self.assertTrue(ctrl.active_session.speech_active)
+                self.assertFalse(ctrl.active_session.turn_active)
+
+                # 10s later (> 6s voice_stop_grace): clip MUST stay open because user is still speaking!
+                ctrl.tick(now_mono=24.5)
+                self.assertIsNotNone(ctrl.active_session)
+                self.assertEqual(daemon.stop_calls, 0)
+
+                # User finishes speaking -> turn 2 executes -> quiet grace slices cleanly.
+                ctrl.handle_event(*self._ev("voice.speech_stopped"), now_mono=25.0)
+                ctrl.handle_event(*self._ev("turn.start", turn=2, prompt="Stop that"), now_mono=25.5)
+                ctrl.handle_event(*self._ev("turn.end", turn=2), now_mono=27.0)
+                ctrl.tick(now_mono=33.5)
+                self.assertIsNone(ctrl.active_session)
+                self.assertEqual(daemon.stop_calls, 1)
+
+    def test_silent_native_writer_exit_start_error_isolation_and_shutdown_finally(self):
+        with tempfile.TemporaryDirectory() as td:
+            out_root = Path(td) / "out"
+            out_root.mkdir()
+            daemon = self._make_fake_daemon()
+            ctrl = self.mod.CopilotAutoRecordController(
+                out_root=out_root,
+                telemetry_dir=Path(td) / "telemetry",
+                display=1,
+                with_mic=True,
+                show_clicks=False,
+                notify_enabled=False,
+                stop_grace=2.5,
+                voice_stop_grace=6.0,
+                replay_daemon=daemon,
+                process_check_fn=lambda: True,
+            )
+
+            with mock.patch.object(self.mod, "generate_replay"):
+                # 1. Periodic ping reconciliation detects silent native writer stop within 2s.
+                ctrl.handle_event(*self._ev("voice_session_started"), now_mono=10.0)
+                ctrl.handle_event(*self._ev("turn.start", turn=1, prompt="Run"), now_mono=12.0)
+                self.assertIsNotNone(ctrl.active_session)
+                daemon.server_recording = False  # native ClipWriter stopped on stall
+                ctrl.tick(now_mono=14.5)
+                self.assertGreaterEqual(daemon.reconcile_calls, 1)
+                self.assertIsNone(ctrl.active_session)
+
+                # 2. Session start failure is isolated (never kills watcher) and preserves non-empty native MOV.
+                def boom_with_mov(video_path: Path, *, pre_roll_sec=None):
+                    video_path.write_bytes(b"NATIVE-MOV-KEEP")
+                    raise self.mod.ReplayDaemonError("ambiguous failure")
+
+                with mock.patch.object(daemon, "start_clip", side_effect=boom_with_mov):
+                    ctrl.handle_event(*self._ev("turn.start", turn=2, prompt="Retry"), now_mono=20.0)
+                self.assertIsNone(ctrl.active_session)
+                preserved = [p for p in out_root.rglob("recording.mov") if p.read_bytes() == b"NATIVE-MOV-KEEP"]
+                self.assertEqual(len(preserved), 1)
+
+                # 3. shutdown() still shuts down replay_daemon in finally even if session.stop() raises.
+                ctrl.handle_event(*self._ev("turn.start", turn=3, prompt="Crash"), now_mono=25.0)
+                assert ctrl.active_session is not None
+                with mock.patch.object(ctrl.active_session, "stop", side_effect=RuntimeError("stop failed")):
+                    with self.assertRaises(RuntimeError):
+                        ctrl.shutdown()
+                self.assertEqual(daemon.shutdown_calls, 1)
+                self.assertFalse(daemon.is_running())
 
     def test_voice_stopped_mid_turn_and_process_exit_shutdown_daemon(self):
         with tempfile.TemporaryDirectory() as td:
@@ -2620,6 +2837,7 @@ class CopilotZeroWasteReplayTriggerTests(unittest.TestCase):
                 #    then stops clip AND shuts down the replay daemon.
                 ctrl.handle_event(*self._ev("voice_session_started"), now_mono=10.0)
                 ctrl.handle_event(*self._ev("voice.speech_started"), now_mono=12.0)
+                ctrl.handle_event(*self._ev("voice.speech_stopped"), now_mono=12.8)
                 ctrl.handle_event(*self._ev("turn.start", turn=1, prompt="Run build"), now_mono=13.0)
                 ctrl.handle_event(*self._ev("voice_session_stopped"), now_mono=14.0)
                 ctrl.tick(now_mono=18.0)
@@ -2632,17 +2850,26 @@ class CopilotZeroWasteReplayTriggerTests(unittest.TestCase):
                 self.assertFalse(daemon.is_running())
                 self.assertEqual(daemon.shutdown_calls, 1)
 
-                # 2. If CopilotSkydive exits while replay daemon is in standby, daemon shuts down.
+                # 2. Live session.end clears voice_active and shuts down standby daemon.
+                ctrl.handle_event(*self._ev("voice_session_started"), now_mono=25.0)
+                self.assertTrue(daemon.is_running())
+                ctrl.handle_event(*self._ev("session.end"), now_mono=26.0)
+                self.assertFalse(ctrl.voice_active)
+                self.assertFalse(daemon.is_running())
+                self.assertEqual(daemon.shutdown_calls, 2)
+
+                # 3. If CopilotSkydive exits while replay daemon is in standby, daemon shuts down.
                 ctrl.handle_event(*self._ev("voice_session_started"), now_mono=30.0)
                 self.assertTrue(daemon.is_running())
                 copilot_alive["ok"] = False
                 ctrl.tick(now_mono=33.0)
                 self.assertFalse(daemon.is_running())
-                self.assertEqual(daemon.shutdown_calls, 2)
+                self.assertEqual(daemon.shutdown_calls, 3)
 
-    def test_detect_active_voice_session_from_telemetry_tail(self):
+    def test_detect_active_voice_session_boundary_and_legacy_no_replay_buffer_mode(self):
         with tempfile.TemporaryDirectory() as td:
-            tdir = Path(td)
+            tdir = Path(td) / "telemetry"
+            tdir.mkdir()
             f = tdir / "events-20261227.jsonl"
             watcher = self.mod.CopilotTelemetryWatcher(tdir)
             self.assertFalse(watcher.detect_active_voice_session())
@@ -2653,11 +2880,53 @@ class CopilotZeroWasteReplayTriggerTests(unittest.TestCase):
             )
             self.assertTrue(watcher.detect_active_voice_session())
 
+            # Crashed prior session left voice_session_started open, followed by a new session.start -> False!
+            f.write_text(
+                '{"sid":"old","name":"voice_session_started"}\n{"sid":"new","name":"session.start"}\n',
+                encoding="utf-8",
+            )
+            self.assertFalse(watcher.detect_active_voice_session())
+
             f.write_text(
                 '{"sid":"s1","name":"voice_session_started"}\n{"sid":"s1","name":"voice_session_stopped"}\n',
                 encoding="utf-8",
             )
             self.assertFalse(watcher.detect_active_voice_session())
+
+            # Legacy --no-replay-buffer mode (replay_daemon=None): voice_session_started starts
+            # recording immediately and stays active until voice_session_stopped + stop_grace!
+            out_root = Path(td) / "legacy-out"
+            out_root.mkdir()
+            ctrl = self.mod.CopilotAutoRecordController(
+                out_root=out_root,
+                telemetry_dir=tdir,
+                display=1,
+                with_mic=True,
+                show_clicks=False,
+                notify_enabled=False,
+                stop_grace=2.5,
+                voice_stop_grace=6.0,
+                replay_daemon=None,
+                process_check_fn=lambda: True,
+            )
+            with mock.patch.object(self.mod.MacAudioVideoRecorder, "start") as rec_start, \
+                 mock.patch.object(self.mod.MacAudioVideoRecorder, "stop", return_value=(0, "", True)) as rec_stop, \
+                 mock.patch.object(self.mod.MacAudioVideoRecorder, "is_alive", return_value=True), \
+                 mock.patch.object(self.mod, "generate_replay"):
+                ctrl.handle_event(*self._ev("voice_session_started"), now_mono=10.0)
+                rec_start.assert_called_once()
+                self.assertIsNotNone(ctrl.active_session)
+                # Stays open across long silence while voice is still active in legacy mode.
+                ctrl.tick(now_mono=40.0)
+                self.assertIsNotNone(ctrl.active_session)
+                # Stops cleanly after voice_session_stopped + stop_grace.
+                ctrl.handle_event(*self._ev("voice_session_stopped"), now_mono=45.0)
+                ctrl.tick(now_mono=47.0)
+                self.assertIsNotNone(ctrl.active_session)
+                ctrl.tick(now_mono=48.0)
+                self.assertIsNone(ctrl.active_session)
+                rec_stop.assert_called_once()
+                self.assertEqual(len(list(out_root.iterdir())), 1)
 
 
 if __name__ == "__main__":

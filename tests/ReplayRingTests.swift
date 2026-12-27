@@ -16,7 +16,8 @@ struct ReplayRingTests {
             try testSampleBufferRetimingAndSyncDetection()
             try testAudioRingSampleAccurateSlicingAndWrapAround()
             try testAudioRingSleepJumpAndSilencePadding()
-            print("ReplayRing: 5 passed")
+            try testClipAudioScheduleSettleAndPreSettleCap()
+            print("ReplayRing: 6 passed")
         } catch {
             print(error)
             exit(1)
@@ -249,5 +250,41 @@ struct ReplayRingTests {
         // Reading evicted historical range returns silence (not wrapped-around residue).
         let evicted = ring.read(from: 100, count: 4)
         try check(evicted == [0, 0, 0, 0])
+    }
+
+    static func testClipAudioScheduleSettleAndPreSettleCap() throws {
+        // Settle window matches the 350ms reorder window (never prematurely flushes 200ms of silence at 0.15s).
+        try check(ClipAudioSchedule.stopAudioSettleSec == 0.35)
+        try check(ClipAudioSchedule.reorderSamples == 16_800)
+
+        let finalEnd: Int64 = 100_000
+        let cursor: Int64 = 83_200 // exactly 350ms behind finalEnd
+
+        // At 0.15s post-stop, live nowSample has only moved +7,200 samples; must NOT settle yet.
+        let at150ms = ClipAudioSchedule.target(
+            audioCursor: cursor,
+            nowSample: finalEnd + 7_200,
+            stopElapsedSec: 0.15,
+            finalAudioEndSample: finalEnd
+        )
+        try check(at150ms.targetEnd == 90_400 && !at150ms.flushingFinalTail)
+
+        // Pre-settle liveTarget must never overshoot finalAudioEndSample even if nowSample jumps ahead.
+        let capped = ClipAudioSchedule.target(
+            audioCursor: cursor,
+            nowSample: finalEnd + 40_000,
+            stopElapsedSec: 0.20,
+            finalAudioEndSample: finalEnd
+        )
+        try check(capped.targetEnd == finalEnd && capped.flushingFinalTail)
+
+        // At >= 0.35s post-stop, settles cleanly to exact finalAudioEndSample for tail flush.
+        let settled = ClipAudioSchedule.target(
+            audioCursor: cursor,
+            nowSample: finalEnd + 10_000,
+            stopElapsedSec: 0.35,
+            finalAudioEndSample: finalEnd
+        )
+        try check(settled.targetEnd == finalEnd && settled.flushingFinalTail)
     }
 }
