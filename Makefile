@@ -25,6 +25,8 @@ $(CAPTURE_LINK): $(wildcard $(CAPTURE)/*.swift) $(CAPTURE)/Info.plist Makefile
 test-capture: build-capture
 	swiftc $(CAPTURE_FLAGS) $(CAPTURE)/AudioTimeline.swift tests/AudioTimelineTests.swift -o .build/audio-tests
 	.build/audio-tests
+	swiftc $(CAPTURE_FLAGS) $(CAPTURE)/AudioTimeline.swift $(CAPTURE)/ReplayRing.swift tests/ReplayRingTests.swift -o .build/replay-ring-tests
+	.build/replay-ring-tests
 
 smoke-capture: build-capture
 	python3 -B tests/smoke_capture.py
@@ -58,6 +60,6 @@ status:
 	./bin/skydive-auto-record status
 
 clean:
-	rm -rf .build/SkydiveCapture.app .build/skydive-capture .build/audio-tests
+	rm -rf .build/SkydiveCapture.app .build/skydive-capture .build/audio-tests .build/replay-ring-tests
 	rm -f skydive-trace/probe/sdprobe skydive-trace/probe/sdoverlay
 	find . -type d -name __pycache__ -prune -exec rm -rf {} +

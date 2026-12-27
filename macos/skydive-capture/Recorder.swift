@@ -62,8 +62,11 @@ final class StatusChannel: @unchecked Sendable {
 }
 
 struct Options {
-    let output: URL
+    let output: URL?
     var statusDir: URL?
+    var replayDaemon = false
+    var controlDir: URL?
+    var preRoll = 3.0
     var display = 1
     var width = 1440
     var fps = 12
@@ -82,7 +85,8 @@ struct Options {
                 if let raw = args.next(), !raw.isEmpty {
                     found = URL(fileURLWithPath: raw)
                 }
-            case "--output", "--codec", "--display", "--width", "--fps", "--quality", "--audio-bitrate":
+            case "--output", "--control-dir", "--pre-roll", "--codec",
+                 "--display", "--width", "--fps", "--quality", "--audio-bitrate":
                 _ = args.next()
             default:
                 continue
@@ -99,12 +103,24 @@ struct Options {
             case let arg where arg.hasPrefix("-psn_"): continue
             case "--no-mic": audio = false
             case "--show-clicks": clicks = true
+            case "--replay-daemon": replayDaemon = true
             case "--output": path = args.next()
             case "--status-dir":
                 guard let dir = args.next(), !dir.isEmpty else {
                     throw CaptureError("Missing value for --status-dir")
                 }
                 statusDir = URL(fileURLWithPath: dir)
+            case "--control-dir":
+                guard let dir = args.next(), !dir.isEmpty else {
+                    throw CaptureError("Missing value for --control-dir")
+                }
+                controlDir = URL(fileURLWithPath: dir)
+            case "--pre-roll":
+                guard let raw = args.next(), let value = Double(raw),
+                      value.isFinite, (0.5...10.0).contains(value) else {
+                    throw CaptureError("Expected --pre-roll SECONDS in 0.5...10.0")
+                }
+                preRoll = value
             case "--codec":
                 switch args.next() {
                 case "h264": codec = .h264
@@ -127,10 +143,24 @@ struct Options {
                 }
             }
         }
-        guard let path, !path.isEmpty else { throw CaptureError("Expected --output PATH") }
-        output = URL(fileURLWithPath: path)
-        guard !FileManager.default.fileExists(atPath: output.path) else {
-            throw CaptureError("Refusing to overwrite \(output.lastPathComponent)")
+        if replayDaemon {
+            guard controlDir != nil else {
+                throw CaptureError("Expected --control-dir DIR with --replay-daemon")
+            }
+            guard path == nil else {
+                throw CaptureError("Cannot combine --output with --replay-daemon")
+            }
+            output = nil
+        } else {
+            guard controlDir == nil else {
+                throw CaptureError("--control-dir requires --replay-daemon")
+            }
+            guard let path, !path.isEmpty else { throw CaptureError("Expected --output PATH") }
+            let outURL = URL(fileURLWithPath: path)
+            guard !FileManager.default.fileExists(atPath: outURL.path) else {
+                throw CaptureError("Refusing to overwrite \(outURL.lastPathComponent)")
+            }
+            output = outURL
         }
     }
 }
@@ -155,6 +185,7 @@ final class Recorder: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Sen
 
     // Keep the main run loop alive for Core Audio route / capture notifications.
     static func main() {
+        signal(SIGPIPE, SIG_IGN)
         Task { @MainActor in await run() }
         CFRunLoopRun()
     }
@@ -191,16 +222,25 @@ final class Recorder: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Sen
             if status?.isCancelled == true {
                 throw CaptureError("Capture cancelled before writer init")
             }
-            let recorder = try Recorder(
-                options, display: displays[options.display - 1], allowMic: mic, status: status
-            )
-            let result = await withCheckedContinuation { waiter in
-                recorder.queue.async {
-                    recorder.waiter = waiter
-                    recorder.start()
+            let selectedDisplay = displays[options.display - 1]
+            if options.replayDaemon {
+                let daemon = try ReplayDaemon(
+                    options, display: selectedDisplay, allowMic: mic, status: status
+                )
+                let result = await daemon.run()
+                withExtendedLifetime((daemon, status)) { terminate(result, status: status) }
+            } else {
+                let recorder = try Recorder(
+                    options, display: selectedDisplay, allowMic: mic, status: status
+                )
+                let result = await withCheckedContinuation { waiter in
+                    recorder.queue.async {
+                        recorder.waiter = waiter
+                        recorder.start()
+                    }
                 }
+                withExtendedLifetime((recorder, status)) { terminate(result, status: status) }
             }
-            withExtendedLifetime((recorder, status)) { terminate(result, status: status) }
         } catch {
             report("Capture startup: \(error)")
             terminate(1, status: status)

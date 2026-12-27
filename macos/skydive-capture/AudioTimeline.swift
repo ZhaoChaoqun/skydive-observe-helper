@@ -11,6 +11,20 @@ struct CaptureError: Error, CustomStringConvertible {
 struct AudioTimeline {
     static let rate = 48_000
     enum Track: Int { case system, microphone }
+
+    static func gain(for track: Track) -> Float {
+        track == .system ? 0.65 : 1.0
+    }
+
+    /// Unity gain and slope up to the knee, then smoothly approach
+    /// 0.95 to leave headroom for AAC intersample peaks.
+    static func softLimit(_ value: Float) -> Float {
+        let magnitude = abs(value)
+        guard magnitude > 0.85 else { return value }
+        let limited = 0.85 + 0.10 * tanh((magnitude - 0.85) / 0.10)
+        return value < 0 ? -limited : limited
+    }
+
     private var slots = [Float](repeating: 0, count: 3 * rate)
     private var ends = [0, 0]
     private(set) var cursor = 0
@@ -33,7 +47,7 @@ struct AudioTimeline {
         guard end > first else { return }
         if firstPTS[index] == nil { firstPTS[index] = first }
         ends[index] = end
-        let gain: Float = track == .system ? 0.65 : 1.0
+        let gain = Self.gain(for: track)
         for frame in first..<end {
             let sample = samples[frame - start]
             guard sample.isFinite else { continue }
@@ -46,16 +60,7 @@ struct AudioTimeline {
         var result = [Float](repeating: 0, count: count)
         for i in result.indices {
             let slot = (cursor + i) % slots.count
-            // Unity gain and slope up to the knee, then smoothly approach
-            // 0.95 to leave headroom for AAC intersample peaks.
-            let value = slots[slot]
-            let magnitude = abs(value)
-            if magnitude > 0.85 {
-                let limited = 0.85 + 0.10 * tanh((magnitude - 0.85) / 0.10)
-                result[i] = value < 0 ? -limited : limited
-            } else {
-                result[i] = value
-            }
+            result[i] = Self.softLimit(slots[slot])
             slots[slot] = 0
         }
         cursor += count
