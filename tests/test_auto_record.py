@@ -2928,6 +2928,102 @@ class CopilotZeroWasteReplayTriggerTests(unittest.TestCase):
                 rec_stop.assert_called_once()
                 self.assertEqual(len(list(out_root.iterdir())), 1)
 
+    def test_round2_edge_cases_shutdown_failed_drain_wedged_stop_and_session_start(self):
+        with tempfile.TemporaryDirectory() as td:
+            out_root = Path(td) / "out"
+            out_root.mkdir()
+            tdir = Path(td) / "telemetry"
+
+            # 1. Never discard via drop_empty_noise on daemon_shutdown OR when final drain fails/is absent.
+            for label, poll_fn, trigger_shutdown in (
+                ("daemon_shutdown", lambda: [], True),
+                ("drain_absent", None, False),
+                ("drain_raises", mock.Mock(side_effect=OSError("poll failed")), False),
+            ):
+                with self.subTest(case=label):
+                    sub_out = out_root / label
+                    sub_out.mkdir()
+                    daemon = self._make_fake_daemon()
+                    ctrl = self.mod.CopilotAutoRecordController(
+                        out_root=sub_out,
+                        telemetry_dir=tdir,
+                        display=1,
+                        with_mic=True,
+                        show_clicks=False,
+                        notify_enabled=False,
+                        stop_grace=2.5,
+                        voice_stop_grace=6.0,
+                        replay_daemon=daemon,
+                        drop_empty_noise=True,
+                        process_check_fn=lambda: True,
+                        poll_events_fn=poll_fn,
+                    )
+                    with mock.patch.object(self.mod, "generate_replay"):
+                        ctrl.handle_event(*self._ev("voice_session_started"), now_mono=10.0)
+                        ctrl.handle_event(*self._ev("voice.speech_started"), now_mono=11.0)
+                        ctrl.handle_event(*self._ev("voice.speech_stopped"), now_mono=11.3)
+                        ctrl.handle_event(*self._ev("voice.vad_rejected"), now_mono=11.4)
+                        if trigger_shutdown:
+                            ctrl.shutdown()
+                        else:
+                            ctrl.tick(now_mono=14.0)
+                    self.assertEqual(len(list(sub_out.iterdir())), 1, f"{label} must preserve clip")
+
+            # 2. stop_clip timeout while ping confirms recording=True forcefully shuts down wedged daemon.
+            wedged_out = out_root / "wedged"
+            wedged_out.mkdir()
+            wedged_daemon = self._make_fake_daemon()
+            wedged_daemon.ensure_started()
+            clip_dir = wedged_out / "clip"
+            clip_dir.mkdir()
+            clip_rec = self.mod.ReplayClipRecorder(
+                wedged_daemon, clip_dir, clip_dir / "recording.mov", 1, True, False, pre_roll_sec=3.0
+            )
+            clip_rec.start()
+            self.assertTrue(wedged_daemon.recording_active)
+
+            def fail_stop_while_still_recording():
+                wedged_daemon.recording_active = True
+                raise self.mod.ReplayDaemonError("stop timed out")
+
+            with mock.patch.object(wedged_daemon, "stop_clip", side_effect=fail_stop_while_still_recording):
+                rc, err, mux_ok = clip_rec.stop()
+            self.assertEqual(rc, 1)
+            self.assertIn("stop timed out", err)
+            self.assertFalse(mux_ok)
+            self.assertEqual(wedged_daemon.shutdown_calls, 1)
+            self.assertFalse(wedged_daemon.is_running())
+            self.assertFalse(wedged_daemon.recording_active)
+
+            # 3. Live session.start clears stale voice_active even while a prior clip is active.
+            relaunch_out = out_root / "relaunch"
+            relaunch_out.mkdir()
+            relaunch_daemon = self._make_fake_daemon()
+            ctrl_r = self.mod.CopilotAutoRecordController(
+                out_root=relaunch_out,
+                telemetry_dir=tdir,
+                display=1,
+                with_mic=True,
+                show_clicks=False,
+                notify_enabled=False,
+                stop_grace=2.5,
+                voice_stop_grace=6.0,
+                replay_daemon=relaunch_daemon,
+                process_check_fn=lambda: True,
+                poll_events_fn=lambda: [],
+            )
+            with mock.patch.object(self.mod, "generate_replay"):
+                ctrl_r.handle_event(*self._ev("voice_session_started"), now_mono=10.0)
+                ctrl_r.handle_event(*self._ev("turn.start", turn=1, prompt="Old"), now_mono=12.0)
+                self.assertTrue(ctrl_r.voice_active)
+                ctrl_r.handle_event(*self._ev("session.start", sid="new-sid"), now_mono=15.0)
+                self.assertFalse(ctrl_r.voice_active)
+                ctrl_r.handle_event(*self._ev("turn.end", turn=1), now_mono=16.0)
+                # Uses non-voice stop_grace (2.5s) and shuts down daemon once old clip finishes.
+                ctrl_r.tick(now_mono=18.6)
+                self.assertIsNone(ctrl_r.active_session)
+                self.assertEqual(relaunch_daemon.shutdown_calls, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

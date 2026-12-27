@@ -184,7 +184,8 @@ final class ClipWriter {
         guard !flushedFrames.isEmpty else {
             throw CaptureError("Cannot initialize clip without video frames")
         }
-        guard !FileManager.default.fileExists(atPath: outputURL.path) else {
+        var existingStat = Darwin.stat()
+        guard lstat(outputURL.path, &existingStat) != 0 else {
             throw CaptureError("Refusing to overwrite \(outputURL.lastPathComponent)")
         }
         guard let formatDesc = CMSampleBufferGetFormatDescription(flushedFrames[0].payload) else {
@@ -868,6 +869,9 @@ final class ReplayDaemon: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked
         let initSys = recentPacketPTS[0].filter { $0 >= selection.originPTS }.count
         let initMic = recentPacketPTS[1].filter { $0 >= selection.originPTS }.count
 
+        var preStat = Darwin.stat()
+        let existedBefore = (lstat(outputURL.path, &preStat) == 0)
+
         do {
             let clip = try ClipWriter(
                 outputURL: outputURL,
@@ -891,7 +895,9 @@ final class ReplayDaemon: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked
                 "clip_origin_host_ns": clip.originHostNS
             ])
         } catch {
-            unlink(outputURL.path)
+            if !existedBefore {
+                unlink(outputURL.path)
+            }
             respond(["ok": false, "error": "\(error)"])
         }
     }

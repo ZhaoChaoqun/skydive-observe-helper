@@ -3287,6 +3287,12 @@ class ReplayClipRecorder:
                 self.native_packets["system_packets"] = int(resp["system_packets"])
         except ReplayDaemonError as exc:
             err_text = str(exc)
+            if self.daemon.recording_active:
+                log(
+                    f"WARN stop_clip failed ({exc}) while daemon still reports recording=True; "
+                    "shutting down wedged replay daemon"
+                )
+                self.daemon.shutdown()
 
         self.audio_mode = _resolve_native_audio_mode(
             self.with_mic, self.audio_mode, self.native_packets
@@ -3561,14 +3567,22 @@ class CopilotRecordingSession:
                     continue
         return copied
 
-    def stop(self, reason: str, *, after_recorder_stop: Any = None) -> None:
+    def stop(
+        self,
+        reason: str,
+        *,
+        after_recorder_stop: Any = None,
+        allow_noise_discard: bool = True,
+    ) -> None:
         ended_epoch = time.time()
         duration = max(0.0, ended_epoch - self.started_epoch)
         rec_rc, err_text, audio_mux_ok = self.recorder.stop()
+        can_discard = allow_noise_discard and reason != "daemon_shutdown"
         if after_recorder_stop is not None:
-            after_recorder_stop(self)
+            if after_recorder_stop(self) is False:
+                can_discard = False
 
-        if self.should_discard_empty_noise():
+        if can_discard and self.should_discard_empty_noise():
             shutil.rmtree(self.bundle_dir, ignore_errors=True)
             log(
                 f"COPILOT NOISE CLIP DISCARDED sid={self.sid} dur={duration:.1f}s "
@@ -3791,12 +3805,11 @@ class CopilotAutoRecordController:
         sid = str(evt.get("sid") or "copilot")
 
         if name == "session.start":
+            self.voice_active = False
             if self.active_session is not None:
                 self.active_session.record_event(raw_line, evt, now_mono=now_m)
-            elif self.voice_active:
-                self.voice_active = False
-                if self.replay_daemon is not None and self.replay_daemon.is_running():
-                    self.replay_daemon.shutdown()
+            elif self.replay_daemon is not None and self.replay_daemon.is_running():
+                self.replay_daemon.shutdown()
             return
 
         if name == "voice_session_started":
@@ -3850,13 +3863,13 @@ class CopilotAutoRecordController:
         self.active_session = None
         mid_stop_events: list[tuple[str, dict[str, Any]]] = []
 
-        def _drain_mid_stop(closing: CopilotRecordingSession) -> None:
+        def _drain_mid_stop(closing: CopilotRecordingSession) -> bool:
             if self._poll_events_fn is None:
-                return
+                return False
             try:
                 polled = self._poll_events_fn()
             except Exception:
-                return
+                return False
             for _path, raw_line, evt in polled:
                 mid_stop_events.append((raw_line, evt))
                 ev_name = str(evt.get("name") or "")
@@ -3865,6 +3878,7 @@ class CopilotAutoRecordController:
                     or ev_name in COPILOT_PRESERVE_SPEECH_EVENTS
                 ):
                     closing.record_event(raw_line, evt, now_mono=now_mono)
+            return True
 
         session.stop(reason=reason, after_recorder_stop=_drain_mid_stop)
 
@@ -3872,13 +3886,11 @@ class CopilotAutoRecordController:
             for raw_line, evt in mid_stop_events:
                 self.handle_event(raw_line, evt, now_mono=now_mono)
 
-        if (
-            self.active_session is None
-            and not self.voice_active
-            and self.replay_daemon is not None
-            and self.replay_daemon.is_running()
-        ):
-            self.replay_daemon.shutdown()
+        if self.active_session is None and self.replay_daemon is not None:
+            if self.replay_daemon.recording_active or (
+                not self.voice_active and self.replay_daemon.is_running()
+            ):
+                self.replay_daemon.shutdown()
 
     def tick(self, now_mono: float | None = None) -> None:
         now_m = time.monotonic() if now_mono is None else now_mono
@@ -3955,7 +3967,7 @@ class CopilotAutoRecordController:
             if self.active_session is not None:
                 session = self.active_session
                 self.active_session = None
-                session.stop(reason="daemon_shutdown")
+                session.stop(reason="daemon_shutdown", allow_noise_discard=False)
         finally:
             if self.replay_daemon is not None:
                 self.replay_daemon.shutdown()
