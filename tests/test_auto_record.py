@@ -1,8 +1,13 @@
+import fcntl
 import importlib.machinery
 import importlib.util
 import json
 import os
+import plistlib
+import shutil
+import signal
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -210,48 +215,376 @@ class CompressionConfigAndCommandTests(unittest.TestCase):
         self.assertEqual(bad_cfg.hevc_quality, 45)
 
 
-class NativeBuildTests(unittest.TestCase):
-    def test_refresh_on_source_or_plist_change_publishes_only_successful_builds(self):
+class SigningIdentityTests(unittest.TestCase):
+    def test_parse_identities_deduplicates_and_ignores_invalid_entries(self):
         mod = load_auto_record_module()
+        raw = "\n".join([
+            '  1) 0fba1a681741d28abf6ac4cbfb563366f4dfc574 "Apple Development: Foo (TEAM1)"',
+            '  2) 0FBA1A681741D28ABF6AC4CBFB563366F4DFC574 "Apple Development: Foo (TEAM1)"',
+            '  3) ACA065011D6E772823275FEFC6A0B5D06B800D07 "Apple Development: Bar (TEAM2)"',
+            '  4) 1111111111111111111111111111111111111111 "Apple Development: Expired" (CSSMERR_TP_CERT_EXPIRED)',
+            "     3 valid identities found",
+        ])
+        self.assertEqual(
+            mod.parse_codesigning_identities(raw),
+            [
+                ("0FBA1A681741D28ABF6AC4CBFB563366F4DFC574", "Apple Development: Foo (TEAM1)"),
+                ("ACA065011D6E772823275FEFC6A0B5D06B800D07", "Apple Development: Bar (TEAM2)"),
+            ],
+        )
+
+    def test_select_signing_identity_disambiguates_duplicates_and_respects_overrides(self):
+        mod = load_auto_record_module()
+        sha_a = "A" * 40
+        sha_b = "B" * 40
+        sha_c = "C" * 40
+        duplicates = [
+            (sha_b, "Apple Development: Same User (TEAM1)"),
+            (sha_a, "Apple Development: Same User (TEAM1)"),
+            (sha_c, "Apple Development: Zeta User (TEAM2)"),
+        ]
+
+        # Duplicate identical CNs resolve deterministically to a 40-char SHA-1 (no `ambiguous` failure).
+        picked = mod.select_signing_identity({}, identities=duplicates)
+        self.assertEqual(picked.identity, sha_a)
+        self.assertFalse(picked.adhoc)
+
+        # Preserve existing bundle's valid signing authority across rebuilds,
+        # prioritizing an already-installed app ahead of local build bundles.
+        with mock.patch.object(
+            mod,
+            "inspect_bundle_signature",
+            side_effect=[
+                mod.BundleSignature(adhoc=False, authority="Apple Development: Zeta User (TEAM2)"),
+            ],
+        ):
+            kept = mod.select_signing_identity(
+                {},
+                existing_apps=(Path("/tmp/installed.app"), Path("/tmp/build.app")),
+                identities=duplicates,
+            )
+        self.assertEqual(kept.identity, sha_c)
+        self.assertEqual(kept.cn, "Apple Development: Zeta User (TEAM2)")
+
+        # SKYDIVE_SIGN_IDENTITY overrides: CN -> SHA-1, substring -> SHA-1, raw SHA-1, explicit `-`, custom.
+        by_cn = mod.select_signing_identity(
+            {"SKYDIVE_SIGN_IDENTITY": "Apple Development: Same User (TEAM1)"}, identities=duplicates
+        )
+        self.assertEqual(by_cn.identity, sha_a)
+        by_sub = mod.select_signing_identity(
+            {"SKYDIVE_SIGN_IDENTITY": "Zeta"}, identities=duplicates
+        )
+        self.assertEqual(by_sub.identity, sha_c)
+        by_sha = mod.select_signing_identity(
+            {"SKYDIVE_SIGN_IDENTITY": sha_b.lower()}, identities=duplicates
+        )
+        self.assertEqual(by_sha.identity, sha_b)
+        explicit_adhoc = mod.select_signing_identity({"SKYDIVE_SIGN_IDENTITY": "-"}, identities=duplicates)
+        self.assertEqual(explicit_adhoc.identity, "-")
+        self.assertTrue(explicit_adhoc.adhoc)
+        custom = mod.select_signing_identity({"SKYDIVE_SIGN_IDENTITY": "Custom Keychain Cert"}, identities=duplicates)
+        self.assertEqual(custom.identity, "Custom Keychain Cert")
+        self.assertFalse(custom.adhoc)
+
+        # Secondary fallback to Developer ID Application when no Apple Development cert exists.
+        dev_id = mod.select_signing_identity(
+            {}, identities=[(sha_b, "Developer ID Application: Org (TEAM9)")]
+        )
+        self.assertEqual(dev_id.identity, sha_b)
+        self.assertFalse(dev_id.adhoc)
+
+        # Fall back to adhoc `-` only when no valid local cert exists or in CI.
+        none_avail = mod.select_signing_identity({}, identities=[])
+        self.assertEqual(none_avail.identity, "-")
+        self.assertTrue(none_avail.adhoc)
+        ci_env = mod.select_signing_identity({"CI": "true"}, identities=duplicates)
+        self.assertEqual(ci_env.identity, "-")
+        self.assertTrue(ci_env.adhoc)
+
+    def test_inspect_bundle_signature_extracts_leaf_sha1_and_detects_same_cn_renewal(self):
+        mod = load_auto_record_module()
+        import hashlib
+
+        leaf_der = b"synthetic-leaf-certificate-der-bytes"
+        expected_sha = hashlib.sha1(leaf_der).hexdigest().upper()
+        other_sha = "F" * 40
+        cn = "Apple Development: Renewed User (TEAM1)"
+
+        with tempfile.TemporaryDirectory() as td:
+            app = Path(td) / "SkydiveCapture.app"
+            (app / "Contents" / "_CodeSignature").mkdir(parents=True)
+
+            def fake_codesign(cmd, **kwargs):
+                prefix_arg = next(a for a in cmd if a.startswith("--extract-certificates="))
+                prefix = prefix_arg.split("=", 1)[1]
+                Path(f"{prefix}0").write_bytes(leaf_der)
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout="", stderr=f"Authority={cn}\nTeamIdentifier=TEAM1\n"
+                )
+
+            with mock.patch.object(mod, "find_media_tool", return_value="/usr/bin/codesign"), \
+                 mock.patch.object(subprocess, "run", side_effect=fake_codesign):
+                sig = mod.inspect_bundle_signature(app)
+
+        self.assertEqual(sig, mod.BundleSignature(adhoc=False, authority=cn, sha1=expected_sha))
+        # Exact SHA-1 matches; same CN with a different SHA-1 (renewed cert / explicit SHA-1) does NOT match.
+        self.assertTrue(mod._signature_matches(sig, mod.SigningIdentity(expected_sha, cn, False, cn)))
+        self.assertFalse(mod._signature_matches(sig, mod.SigningIdentity(other_sha, cn, False, cn)))
+        self.assertFalse(mod._signature_matches(sig, mod.SigningIdentity("-", "adhoc", True)))
+
+
+class NativeBuildTests(unittest.TestCase):
+    @staticmethod
+    def _write_plist(path: Path, bundle_id: str = "com.skydive.observe.capture", **extra) -> None:
+        data = {
+            "CFBundleIdentifier": bundle_id,
+            "CFBundleExecutable": "skydive-capture",
+            "CFBundlePackageType": "APPL",
+            "LSUIElement": True,
+            **extra,
+        }
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "wb") as f:
+            plistlib.dump(data, f)
+
+    def test_repo_info_plist_uses_lsuielement_and_expected_metadata(self):
+        plist_path = Path(__file__).resolve().parents[1] / "macos" / "skydive-capture" / "Info.plist"
+        with open(plist_path, "rb") as f:
+            info = plistlib.load(f)
+        self.assertEqual(info["CFBundleIdentifier"], "com.skydive.observe.capture")
+        self.assertEqual(info["CFBundleExecutable"], "skydive-capture")
+        self.assertEqual(info["CFBundlePackageType"], "APPL")
+        self.assertTrue(info.get("LSUIElement"))
+        self.assertNotIn("LSBackgroundOnly", info)
+        self.assertTrue(info.get("NSMicrophoneUsageDescription"))
+        self.assertTrue(info.get("NSScreenCaptureUsageDescription"))
+
+    def test_refresh_builds_signs_verifies_and_publishes_app_bundle_and_compat_symlink(self):
+        mod = load_auto_record_module()
+        sha1 = "A" * 40
+        cn = "Apple Development: Test (TEAM1)"
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            binary = root / ".build" / "skydive-capture"
-            for name in ("Recorder.swift", "Movie.swift", "Info.plist"):
+            app_bundle = root / ".build" / "SkydiveCapture.app"
+            compat_link = root / ".build" / "skydive-capture"
+            # Pre-populate a legacy bare binary to confirm atomic symlink replacement.
+            compat_link.parent.mkdir(parents=True, exist_ok=True)
+            compat_link.write_bytes(b"legacy-bare-binary")
+            for name in ("Recorder.swift", "Movie.swift"):
                 (root / name).write_text("fixture")
+            self._write_plist(root / "Info.plist")
 
-            def build(cmd, **kwargs):
-                self.assertIn("-parse-as-library", cmd)
-                self.assertIn("-warnings-as-errors", cmd)
-                self.assertIn("__info_plist", cmd)
-                self.assertIn(str(root / "Info.plist"), cmd)
-                self.assertIn(str(root / "Movie.swift"), cmd)
-                self.assertIn(str(root / "Recorder.swift"), cmd)
-                target = Path(cmd[cmd.index("-o") + 1])
-                self.assertNotEqual(target, binary)
-                self.assertEqual(target.parent.parent, binary.parent)
-                target.write_bytes(b"helper")
-                target.chmod(0o755)
-                return subprocess.CompletedProcess(cmd, 0, stderr="")
+            compile_count = 0
+            sign_calls: list[list[str]] = []
+            verify_calls: list[list[str]] = []
+            signed_state = {"adhoc": False, "authority": cn, "sha1": sha1}
 
-            with mock.patch.object(mod, "find_media_tool", return_value="/usr/bin/swiftc"), \
-                 mock.patch.object(subprocess, "run", side_effect=build) as run:
-                mod._refresh_native_capture(root, binary)
-                mod._refresh_native_capture(root, binary)
-                self.assertEqual(run.call_count, 1)
-                self.assertEqual(binary.read_bytes(), b"helper")
-                for i, name in enumerate(("Movie.swift", "Info.plist"), 2):
-                    os.utime(binary, (1, 1))
+            def fake_run(cmd, **kwargs):
+                nonlocal compile_count
+                tool = Path(cmd[0]).name
+                if tool == "swiftc":
+                    compile_count += 1
+                    self.assertIn("-parse-as-library", cmd)
+                    self.assertIn("-warnings-as-errors", cmd)
+                    self.assertIn("__info_plist", cmd)
+                    self.assertIn(str(root / "Movie.swift"), cmd)
+                    self.assertIn(str(root / "Recorder.swift"), cmd)
+                    target = Path(cmd[cmd.index("-o") + 1])
+                    self.assertEqual(target.name, "skydive-capture")
+                    self.assertEqual(target.parent.name, "MacOS")
+                    self.assertNotEqual(target.parents[2], app_bundle)
+                    self.assertEqual(target.parents[3].parent, app_bundle.parent)
+                    target.write_bytes(f"helper-{compile_count}".encode())
+                    target.chmod(0o755)
+                    return subprocess.CompletedProcess(cmd, 0, stderr="")
+                if tool == "codesign" and "--sign" in cmd:
+                    sign_calls.append(cmd)
+                    self.assertIn("--force", cmd)
+                    self.assertIn("--deep", cmd)
+                    staged = Path(cmd[-1])
+                    sig_dir = staged / "Contents" / "_CodeSignature"
+                    sig_dir.mkdir(parents=True, exist_ok=True)
+                    (sig_dir / "CodeResources").write_text("signed")
+                    return subprocess.CompletedProcess(cmd, 0, stderr="")
+                if tool == "codesign" and "--verify" in cmd:
+                    verify_calls.append(cmd)
+                    self.assertIn("--deep", cmd)
+                    self.assertIn("--strict", cmd)
+                    return subprocess.CompletedProcess(cmd, 0, stderr="")
+                raise AssertionError(f"Unexpected command: {cmd}")
+
+            def fake_tool(name):
+                return f"/usr/bin/{name}" if name in ("swiftc", "codesign") else None
+
+            fake_sig = mod.SigningIdentity(sha1, f"{cn} ({sha1[:8]})", False, cn)
+            with mock.patch.object(mod, "find_media_tool", side_effect=fake_tool), \
+                 mock.patch.object(mod, "select_signing_identity", return_value=fake_sig) as sel_mock, \
+                 mock.patch.object(
+                     mod,
+                     "inspect_bundle_signature",
+                     side_effect=lambda _p: mod.BundleSignature(
+                         adhoc=signed_state["adhoc"],
+                         authority=signed_state["authority"],
+                         sha1=signed_state["sha1"],
+                     ),
+                 ), \
+                 mock.patch.object(subprocess, "run", side_effect=fake_run) as run:
+                mod._refresh_native_capture(root, app_bundle, compat_link=compat_link)
+                mod._refresh_native_capture(root, app_bundle, compat_link=compat_link)
+                self.assertEqual(compile_count, 1)
+                self.assertEqual(len(sign_calls), 1)
+                self.assertEqual(len(verify_calls), 1)
+                exe = app_bundle / "Contents" / "MacOS" / "skydive-capture"
+                self.assertEqual(exe.read_bytes(), b"helper-1")
+                self.assertTrue((app_bundle / "Contents" / "Info.plist").is_file())
+                self.assertTrue(compat_link.is_symlink())
+                self.assertEqual(os.readlink(compat_link), "SkydiveCapture.app/Contents/MacOS/skydive-capture")
+                self.assertEqual(compat_link.read_bytes(), b"helper-1")
+
+                # Rebuilds when either a Swift source or Info.plist becomes newer.
+                for expected_compile, name in enumerate(("Movie.swift", "Info.plist"), 2):
+                    os.utime(exe, (1, 1))
+                    os.utime(app_bundle / "Contents" / "Info.plist", (1, 1))
                     for fixture in root.glob("*.*"):
                         if fixture.is_file():
                             os.utime(fixture, (0, 0))
                     os.utime(root / name, (2, 2))
-                    mod._refresh_native_capture(root, binary)
-                    self.assertEqual(run.call_count, i)
-                os.utime(binary, (1, 1))
+                    mod._refresh_native_capture(root, app_bundle, compat_link=compat_link)
+                    self.assertEqual(compile_count, expected_compile)
+                    self.assertEqual(exe.read_bytes(), f"helper-{expected_compile}".encode())
+
+                # Signing identity change invalidates cache even when mtimes are up to date (P2-1).
+                signed_state["adhoc"] = True
+                signed_state["authority"] = None
+                signed_state["sha1"] = None
+                mod._refresh_native_capture(root, app_bundle, compat_link=compat_link)
+                self.assertEqual(compile_count, 4)
+                signed_state["adhoc"] = False
+                signed_state["authority"] = cn
+                signed_state["sha1"] = sha1
+
+                # Same CN with a DIFFERENT leaf SHA-1 (renewed/duplicate cert or explicit SHA-1)
+                # must invalidate cache and re-sign!
+                renewed_sha = "C" * 40
+                sel_mock.return_value = mod.SigningIdentity(renewed_sha, f"{cn} ({renewed_sha[:8]})", False, cn)
+                mod._refresh_native_capture(root, app_bundle, compat_link=compat_link)
+                self.assertEqual(compile_count, 5)
+                self.assertEqual(sign_calls[-1][sign_calls[-1].index("--sign") + 1], renewed_sha)
+                signed_state["sha1"] = renewed_sha
+
+                # Switching to another signing authority also invalidates cache.
+                new_cn = "Apple Development: Other (TEAM2)"
+                new_sha = "B" * 40
+                sel_mock.return_value = mod.SigningIdentity(new_sha, new_cn, False, new_cn)
+                mod._refresh_native_capture(root, app_bundle, compat_link=compat_link)
+                self.assertEqual(compile_count, 6)
+                signed_state["authority"] = new_cn
+                signed_state["sha1"] = new_sha
+
+                # Failed codesign verify preserves the last good bundle and cleans temp dirs.
+                os.utime(exe, (1, 1))
+                def fail_verify(cmd, **kwargs):
+                    if "--verify" in cmd:
+                        return subprocess.CompletedProcess(cmd, 1, stderr="invalid signature")
+                    return fake_run(cmd, **kwargs)
+
+                run.side_effect = fail_verify
+                mod._refresh_native_capture(root, app_bundle, compat_link=compat_link)
+                self.assertEqual(exe.read_bytes(), b"helper-6")
+                self.assertEqual(sorted(p.name for p in app_bundle.parent.iterdir()), ["SkydiveCapture.app", "skydive-capture"])
+
+                # Compiler timeout also preserves the last good bundle and leaves no temp clutter.
                 run.side_effect = subprocess.TimeoutExpired("swiftc", 60)
-                mod._refresh_native_capture(root, binary)
-                self.assertEqual(binary.read_bytes(), b"helper")
-                self.assertEqual(list(binary.parent.iterdir()), [binary])
+                mod._refresh_native_capture(root, app_bundle, compat_link=compat_link)
+                self.assertEqual(exe.read_bytes(), b"helper-6")
+                self.assertEqual(sorted(p.name for p in app_bundle.parent.iterdir()), ["SkydiveCapture.app", "skydive-capture"])
+
+    def test_install_native_capture_app_atomically_replaces_existing_bundle(self):
+        mod = load_auto_record_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src" / "SkydiveCapture.app"
+            dest = root / "Applications" / "SkydiveCapture.app"
+            (src / "Contents" / "MacOS").mkdir(parents=True)
+            self._write_plist(src / "Contents" / "Info.plist", CFBundleVersion="2")
+            (src / "Contents" / "MacOS" / "skydive-capture").write_bytes(b"v2-bin")
+            (src / "Contents" / "MacOS" / "skydive-capture").chmod(0o755)
+
+            (dest / "Contents" / "MacOS").mkdir(parents=True)
+            self._write_plist(dest / "Contents" / "Info.plist", CFBundleVersion="1")
+            (dest / "Contents" / "MacOS" / "skydive-capture").write_bytes(b"v1-bin")
+
+            def verify_ok(cmd, **kwargs):
+                self.assertEqual(cmd[:4], ["/usr/bin/codesign", "--verify", "--deep", "--strict"])
+                return subprocess.CompletedProcess(cmd, 0, stderr="")
+
+            with mock.patch.object(mod, "find_media_tool", return_value="/usr/bin/codesign"), \
+                 mock.patch.object(subprocess, "run", side_effect=verify_ok) as run_mock, \
+                 mock.patch.object(mod, "_register_app_bundle") as reg_mock:
+                installed = mod.install_native_capture_app(src, dest)
+
+            self.assertEqual(installed, dest)
+            run_mock.assert_called_once()
+            reg_mock.assert_called_once_with(dest)
+            with open(dest / "Contents" / "Info.plist", "rb") as f:
+                self.assertEqual(plistlib.load(f)["CFBundleVersion"], "2")
+            self.assertEqual((dest / "Contents" / "MacOS" / "skydive-capture").read_bytes(), b"v2-bin")
+            self.assertEqual([p.name for p in dest.parent.iterdir()], ["SkydiveCapture.app"])
+
+    def test_app_target_validation_refuses_unrelated_apps_symlinks_and_non_app_dirs(self):
+        mod = load_auto_record_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src" / "SkydiveCapture.app"
+            (src / "Contents" / "MacOS").mkdir(parents=True)
+            self._write_plist(src / "Contents" / "Info.plist")
+            (src / "Contents" / "MacOS" / "skydive-capture").write_bytes(b"v2-bin")
+            (src / "Contents" / "MacOS" / "skydive-capture").chmod(0o755)
+
+            # 1. Unrelated .app with different CFBundleIdentifier must be rejected and untouched.
+            other_app = root / "Applications" / "OtherApp.app"
+            (other_app / "Contents" / "MacOS").mkdir(parents=True)
+            self._write_plist(other_app / "Contents" / "Info.plist", bundle_id="com.example.other")
+            sentinel = other_app / "Contents" / "MacOS" / "keep-me"
+            sentinel.write_bytes(b"precious")
+            with self.assertRaisesRegex(RuntimeError, "CFBundleIdentifier"):
+                mod.install_native_capture_app(src, other_app)
+            self.assertEqual(sentinel.read_bytes(), b"precious")
+
+            # 2. Existing .app missing Contents/Info.plist or with corrupt plist is rejected.
+            empty_app = root / "Applications" / "Empty.app"
+            empty_app.mkdir(parents=True)
+            (empty_app / "marker").write_text("keep")
+            with self.assertRaisesRegex(RuntimeError, "Info.plist"):
+                mod.install_native_capture_app(src, empty_app)
+            self.assertTrue((empty_app / "marker").is_file())
+
+            corrupt_app = root / "Applications" / "Corrupt.app"
+            (corrupt_app / "Contents").mkdir(parents=True)
+            (corrupt_app / "Contents" / "Info.plist").write_text("not-valid-plist")
+            with self.assertRaisesRegex(RuntimeError, "unreadable Info.plist"):
+                mod.install_native_capture_app(src, corrupt_app)
+            self.assertEqual((corrupt_app / "Contents" / "Info.plist").read_text(), "not-valid-plist")
+
+            # 3. Symlink target is rejected without touching symlink or target.
+            link_app = root / "Applications" / "Linked.app"
+            os.symlink(other_app, link_app)
+            with self.assertRaisesRegex(RuntimeError, "symlink"):
+                mod.install_native_capture_app(src, link_app)
+            self.assertTrue(link_app.is_symlink())
+            self.assertEqual(sentinel.read_bytes(), b"precious")
+
+            # 4. Non-.app directory and filesystem root are rejected for both build and install.
+            plain_dir = root / "Applications" / "NotAnApp"
+            plain_dir.mkdir(parents=True)
+            (plain_dir / "note.txt").write_text("keep")
+            for bad_target in (plain_dir, Path("/"), root / ".app"):
+                with self.subTest(bad_target=bad_target):
+                    with self.assertRaises(RuntimeError):
+                        mod.install_native_capture_app(src, bad_target)
+                    with self.assertRaises(RuntimeError):
+                        mod.build_native_capture_app(root, bad_target)
+            self.assertEqual((plain_dir / "note.txt").read_text(), "keep")
 
 
 class NativeCaptureTests(unittest.TestCase):
@@ -259,7 +592,9 @@ class NativeCaptureTests(unittest.TestCase):
         self.mod = load_auto_record_module()
         self.bundle = Path("test-bundle")
         self.video = self.bundle / "recording.mov"
-        self.binary = Path(self.mod.__file__).resolve().parents[1] / ".build" / "skydive-capture"
+        repo = Path(self.mod.__file__).resolve().parents[1]
+        self.app_bundle = repo / ".build" / "SkydiveCapture.app"
+        self.binary = repo / ".build" / "skydive-capture"
         self.rec = self.mod.MacAudioVideoRecorder(
             self.bundle, self.video, 2, True, True, self.mod.CompressionConfig()
         )
@@ -271,7 +606,15 @@ class NativeCaptureTests(unittest.TestCase):
         self.is_file = self._patch(Path, "is_file", return_value=True)
         self.access = self._patch(os, "access", return_value=True)
         self.refresh = self._patch(self.mod, "_refresh_native_capture")
-        env = mock.patch.dict(os.environ, {"SKYDIVE_RECORD_NATIVE": "", "SKYDIVE_CAPTURE_BIN": ""})
+        self.bundles_match = self._patch(self.mod, "_bundles_match", return_value=False)
+        env = mock.patch.dict(
+            os.environ,
+            {
+                "SKYDIVE_RECORD_NATIVE": "",
+                "SKYDIVE_CAPTURE_BIN": "",
+                "SKYDIVE_CAPTURE_DIRECT": "1",
+            },
+        )
         env.start()
         self.addCleanup(env.stop)
 
@@ -297,14 +640,52 @@ class NativeCaptureTests(unittest.TestCase):
         return proc
 
     def test_native_gates_and_explicit_binary(self):
-        with mock.patch.dict(os.environ, {"SKYDIVE_CAPTURE_BIN": "/opt/recorders/capture"}):
+        # Explicit bare executable bypasses refresh and forces direct Popen (app_bundle=None).
+        with mock.patch.dict(os.environ, {"SKYDIVE_CAPTURE_BIN": "/opt/recorders/capture", "SKYDIVE_CAPTURE_DIRECT": ""}):
+            target = self.mod.resolve_native_capture()
+            self.assertEqual(target, self.mod.NativeCaptureTarget(Path("/opt/recorders/capture").resolve(), None))
             self.assertEqual(self.mod.native_capture_binary(), Path("/opt/recorders/capture").resolve())
             self.access.return_value = False
             self.assertIsNone(self.mod.native_capture_binary())
             self.access.return_value = True
             self.refresh.assert_not_called()
+
+        # Explicit .app bundle uses LaunchServices unless SKYDIVE_CAPTURE_DIRECT=1.
+        with tempfile.TemporaryDirectory() as td:
+            custom_app = Path(td) / "CustomCapture.app"
+            os.makedirs(custom_app / "Contents" / "MacOS", exist_ok=True)
+            with open(custom_app / "Contents" / "Info.plist", "wb") as f:
+                plistlib.dump({"CFBundleExecutable": "custom-exec"}, f)
+            custom_exe = custom_app / "Contents" / "MacOS" / "custom-exec"
+            custom_exe.write_bytes(b"bin")
+            custom_exe.chmod(0o755)
+            with mock.patch.dict(os.environ, {"SKYDIVE_CAPTURE_BIN": str(custom_app), "SKYDIVE_CAPTURE_DIRECT": ""}):
+                resolved = self.mod.resolve_native_capture()
+                self.assertEqual(resolved, self.mod.NativeCaptureTarget(custom_exe.resolve(), custom_app.resolve()))
+            with mock.patch.dict(os.environ, {"SKYDIVE_CAPTURE_BIN": str(custom_app), "SKYDIVE_CAPTURE_DIRECT": "1"}):
+                resolved_direct = self.mod.resolve_native_capture()
+                self.assertEqual(resolved_direct, self.mod.NativeCaptureTarget(custom_exe.resolve(), None))
+
+        # Default resolves .build/SkydiveCapture.app (or installed ~/Applications/SkydiveCapture.app when bytes match).
+        with mock.patch.dict(os.environ, {"SKYDIVE_CAPTURE_DIRECT": ""}):
+            self.bundles_match.return_value = False
+            self.assertEqual(
+                self.mod.resolve_native_capture(),
+                self.mod.NativeCaptureTarget(self.binary, self.app_bundle),
+            )
+            self.bundles_match.return_value = True
+            self.assertEqual(
+                self.mod.resolve_native_capture(),
+                self.mod.NativeCaptureTarget(self.binary, self.mod.DEFAULT_INSTALL_APP),
+            )
+            self.bundles_match.return_value = False
+
+        # Direct-mode opt-in keeps executable while clearing app_bundle.
+        self.assertEqual(
+            self.mod.resolve_native_capture(),
+            self.mod.NativeCaptureTarget(self.binary, None),
+        )
         self.assertEqual(self.mod.native_capture_binary(), self.binary)
-        self.access.assert_called_with(self.binary, os.X_OK)
         self.access.return_value = False
         self.assertIsNone(self.mod.native_capture_binary())
         self.access.return_value = True
@@ -328,7 +709,9 @@ class NativeCaptureTests(unittest.TestCase):
             "--codec", "h264", "--width", "0", "--fps", "30", "--audio-bitrate", "160k", "--show-clicks",
         ])
         self.assertEqual(self.rec.backend, "skydive-capture")
+        self.assertEqual(self.rec.launch_mode, "direct")
         meta = self.rec.metadata(*self.rec.stop())
+        self.assertEqual(meta["recorder_launch_mode"], "direct")
         self.assertTrue(meta["audio_mux_ok"])
         self.assertFalse(meta["video_compressed"])
         self.assertEqual(meta["mic_lead_ms"], 0)
@@ -359,6 +742,7 @@ class NativeCaptureTests(unittest.TestCase):
                 meta = rec.metadata(*rec.stop())
                 proc.send_signal.assert_called_once_with(self.mod.signal.SIGINT)
                 self.assertEqual(meta["recorder_backend"], "skydive-capture")
+                self.assertEqual(meta["recorder_launch_mode"], "direct")
                 self.assertEqual(meta["recorder_stderr"], "frames=12")
                 self.assertEqual(meta["audio_mode"], mode)
                 self.assertEqual(meta["mic_requested"], requested)
@@ -441,6 +825,22 @@ class NativeCaptureTests(unittest.TestCase):
             self.rec.start()
         self.popen.assert_not_called()
 
+    def test_direct_unreaped_sigkill_preserves_video_and_refuses_fallback(self):
+        proc = self._helper(b"READY mic=1", eof=False)
+        proc.returncode = None
+        proc.poll.return_value = None
+        self._patch(self.mod, "NATIVE_START_TIMEOUT", 0.02)
+        timeout = subprocess.TimeoutExpired("helper", 2)
+        proc.communicate.side_effect = [timeout, timeout, timeout]
+        unlink = self._patch(Path, "unlink")
+        self.rec.use_external_mic = False
+        with self.assertRaisesRegex(RuntimeError, "failed to exit after SIGKILL"):
+            self.rec.start()
+        proc.kill.assert_called_once()
+        unlink.assert_not_called()
+        # Only the native helper was spawned; screencapture fallback must never start.
+        self.popen.assert_called_once()
+
     def test_failed_fallback_screen_launch_also_stops_mic(self):
         self.version.return_value = ("14.7", "", "")
         self.rec.ffmpeg_bin = "ffmpeg"
@@ -451,6 +851,477 @@ class NativeCaptureTests(unittest.TestCase):
             self.rec.start()
         mic.send_signal.assert_called_once_with(self.mod.signal.SIGINT)
         mic.communicate.assert_called_once()
+
+
+class LaunchServicesCaptureTests(unittest.TestCase):
+    _FAKE_APP_SCRIPT = """
+import fcntl, os, signal, sys, time
+from pathlib import Path
+
+mode = sys.argv[1]
+status_dir = Path(sys.argv[2])
+out_path = Path(sys.argv[3])
+stderr_path = Path(sys.argv[4])
+
+lock_fd = os.open(str(status_dir / "alive.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+fcntl.flock(lock_fd, fcntl.LOCK_EX)
+(status_dir / "pid").write_text(f"{os.getpid()}\\n", encoding="utf-8")
+
+def write_stderr(msg):
+    with open(stderr_path, "ab") as f:
+        f.write((msg + "\\n").encode("utf-8"))
+
+if mode == "fail_before_ready":
+    out_path.write_bytes(b"partial")
+    write_stderr("Capture startup: TCC denied")
+    (status_dir / "exit_code").write_text("1\\n", encoding="utf-8")
+    sys.exit(1)
+
+if mode == "exit_after_ready":
+    out_path.write_bytes(b"partial-after-ready")
+    (status_dir / "ready").write_text("READY mic=1\\n", encoding="utf-8")
+    write_stderr("Capture failed; preserving written fragments")
+    (status_dir / "exit_code").write_text("1\\n", encoding="utf-8")
+    sys.exit(1)
+
+if mode == "stall_before_ready":
+    out_path.write_bytes(b"stuck-partial")
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    write_stderr("stalled before ready")
+    while True:
+        time.sleep(0.5)
+
+if mode == "late_ready_on_sigint":
+    out_path.write_bytes(b"READY-JUST-IN-TIME-MOV")
+    def on_late_sigint(_sig, _frame):
+        (status_dir / "ready").write_text("READY mic=1\\n", encoding="utf-8")
+        write_stderr("frames=8 mic_packets=5 system_packets=6")
+        (status_dir / "exit_code").write_text("0\\n", encoding="utf-8")
+        sys.exit(0)
+    signal.signal(signal.SIGINT, on_late_sigint)
+    while True:
+        time.sleep(0.05)
+
+if mode == "wait_for_cancel_or_sigint":
+    # Simulates a helper still running when `/usr/bin/open` timed out or returned non-zero.
+    out_path.write_bytes(b"orphan-candidate")
+    def on_sig(_sig, _frame):
+        write_stderr("reaped after open failure")
+        (status_dir / "exit_code").write_text("1\\n", encoding="utf-8")
+        sys.exit(1)
+    signal.signal(signal.SIGINT, on_sig)
+    while not (status_dir / "cancel").exists() and (status_dir / "armed").exists():
+        time.sleep(0.02)
+    write_stderr("cancelled via sentinel")
+    (status_dir / "exit_code").write_text("1\\n", encoding="utf-8")
+    sys.exit(1)
+
+out_path.write_bytes(b"FAKE-HEVC-MOV")
+def on_sigint(_sig, _frame):
+    write_stderr("frames=36 mic_packets=44 system_packets=55")
+    (status_dir / "exit_code").write_text("0\\n", encoding="utf-8")
+    sys.exit(0)
+
+signal.signal(signal.SIGINT, on_sigint)
+(status_dir / "ready").write_text("READY mic=1\\n", encoding="utf-8")
+while True:
+    time.sleep(0.1)
+"""
+
+    def setUp(self):
+        self.mod = load_auto_record_module()
+        self.children: list[subprocess.Popen[bytes]] = []
+        self.addCleanup(self._reap_children)
+
+    def _reap_children(self):
+        for child in self.children:
+            if child.poll() is None:
+                child.kill()
+            try:
+                child.wait(timeout=2)
+            except Exception:
+                pass
+
+    def _spawn_via_open(self, mode: str):
+        real_popen = subprocess.Popen
+        seen_cmds: list[list[str]] = []
+        seen_status_dirs: list[Path] = []
+
+        def fake_run(cmd, **kwargs):
+            seen_cmds.append(cmd)
+            self.assertEqual(cmd[:3], ["/usr/bin/open", "-n", "-g"])
+            status_dir = Path(cmd[cmd.index("--status-dir") + 1])
+            stderr_path = Path(cmd[cmd.index("--stderr") + 1])
+            out_path = Path(cmd[cmd.index("--output") + 1])
+            seen_status_dirs.append(status_dir)
+            child = real_popen(
+                [sys.executable, "-c", self._FAKE_APP_SCRIPT, mode, str(status_dir), str(out_path), str(stderr_path)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            self.children.append(child)
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+        return fake_run, seen_cmds, seen_status_dirs
+
+    def test_build_launchservices_open_cmd(self):
+        app = Path("/Users/tester/Applications/SkydiveCapture.app")
+        status_dir = Path("/tmp/skydive-status")
+        args = self.mod.build_native_capture_args(
+            Path("/tmp/recording.mov"), 2, self.mod.CompressionConfig(),
+            with_mic=True, show_clicks=True,
+        )
+        cmd = self.mod.build_launchservices_open_cmd(app, args, status_dir)
+        self.assertEqual(cmd, [
+            "/usr/bin/open", "-n", "-g",
+            "--stdout", "/tmp/skydive-status/stdout.log",
+            "--stderr", "/tmp/skydive-status/stderr.log",
+            "-a", "/Users/tester/Applications/SkydiveCapture.app",
+            "--args",
+            "--status-dir", "/tmp/skydive-status",
+            "--output", "/tmp/recording.mov", "--display", "2",
+            "--width", "1440", "--fps", "12", "--quality", "45",
+            "--audio-bitrate", "64k", "--show-clicks",
+        ])
+
+    def test_launchservices_ready_handshake_signal_stderr_and_cleanup(self):
+        with tempfile.TemporaryDirectory() as td:
+            bundle = Path(td)
+            video = bundle / "recording.mov"
+            app = bundle / "SkydiveCapture.app"
+            target = self.mod.NativeCaptureTarget(app / "Contents/MacOS/skydive-capture", app)
+            fake_run, seen_cmds, seen_dirs = self._spawn_via_open("ok")
+
+            rec = self.mod.MacAudioVideoRecorder(
+                bundle, video, 1, True, True, self.mod.CompressionConfig()
+            )
+            with mock.patch.object(self.mod, "resolve_native_capture", return_value=target), \
+                 mock.patch.object(subprocess, "run", side_effect=fake_run):
+                rec.start()
+                self.assertEqual(len(seen_cmds), 1)
+                self.assertEqual(rec.backend, "skydive-capture")
+                self.assertEqual(rec.launch_mode, "launchservices")
+                self.assertEqual(rec.pid, self.children[0].pid)
+                self.assertTrue(rec.is_alive())
+                meta = rec.metadata(*rec.stop())
+
+            self.assertEqual(meta["recorder_backend"], "skydive-capture")
+            self.assertEqual(meta["recorder_launch_mode"], "launchservices")
+            self.assertEqual(meta["recorder_rc"], 0)
+            self.assertEqual(meta["audio_mode"], "native_mic+system_audio")
+            self.assertEqual(meta["mic_packets"], 44)
+            self.assertEqual(meta["system_packets"], 55)
+            self.assertTrue(meta["audio_mux_ok"])
+            self.assertTrue(meta["video_compressed"])
+            self.assertFalse(seen_dirs[0].exists())
+            self.assertEqual([p.name for p in bundle.iterdir()], ["recording.mov"])
+
+    def test_launchservices_open_failure_cleans_status_dir_and_falls_back(self):
+        with tempfile.TemporaryDirectory() as td:
+            bundle = Path(td)
+            video = bundle / "recording.mov"
+            app = bundle / "SkydiveCapture.app"
+            target = self.mod.NativeCaptureTarget(app / "Contents/MacOS/skydive-capture", app)
+            created_dirs: list[Path] = []
+
+            def fail_open(cmd, **kwargs):
+                created_dirs.append(Path(cmd[cmd.index("--status-dir") + 1]))
+                return subprocess.CompletedProcess(cmd, 1, b"", b"LSOpenURLsWithRole() failed")
+
+            rec = self.mod.MacAudioVideoRecorder(
+                bundle, video, 1, False, False, self.mod.CompressionConfig()
+            )
+            fake_sc = mock.Mock(returncode=0)
+            fake_sc.poll.return_value = None
+            with mock.patch.object(self.mod, "resolve_native_capture", return_value=target), \
+                 mock.patch.object(subprocess, "run", side_effect=fail_open), \
+                 mock.patch.object(subprocess, "Popen", return_value=fake_sc) as popen_mock:
+                rec.start()
+
+            self.assertEqual(rec.backend, "screencapture")
+            self.assertEqual(popen_mock.call_args.args[0][0], "/usr/sbin/screencapture")
+            self.assertFalse(created_dirs[0].exists())
+
+    def test_launchservices_early_exit_before_ready_cleans_up_and_falls_back(self):
+        with tempfile.TemporaryDirectory() as td:
+            bundle = Path(td)
+            video = bundle / "recording.mov"
+            app = bundle / "SkydiveCapture.app"
+            target = self.mod.NativeCaptureTarget(app / "Contents/MacOS/skydive-capture", app)
+            fake_run, _cmds, seen_dirs = self._spawn_via_open("fail_before_ready")
+
+            rec = self.mod.MacAudioVideoRecorder(
+                bundle, video, 1, False, False, self.mod.CompressionConfig()
+            )
+            fake_sc = mock.Mock(returncode=0)
+            fake_sc.poll.return_value = None
+            start_t = time.monotonic()
+            with mock.patch.object(self.mod, "resolve_native_capture", return_value=target), \
+                 mock.patch.object(subprocess, "run", side_effect=fake_run), \
+                 mock.patch.object(subprocess, "Popen", return_value=fake_sc) as popen_mock:
+                rec.start()
+            elapsed = time.monotonic() - start_t
+
+            self.assertLess(elapsed, 3.0)
+            self.assertEqual(rec.backend, "screencapture")
+            self.assertEqual(popen_mock.call_args.args[0][0], "/usr/sbin/screencapture")
+            self.assertFalse(video.exists())
+            self.assertFalse(seen_dirs[0].exists())
+
+    def test_launchservices_ready_timeout_escalates_signals_and_cleans_up(self):
+        with tempfile.TemporaryDirectory() as td:
+            bundle = Path(td)
+            video = bundle / "recording.mov"
+            app = bundle / "SkydiveCapture.app"
+            target = self.mod.NativeCaptureTarget(app / "Contents/MacOS/skydive-capture", app)
+            fake_run, _cmds, seen_dirs = self._spawn_via_open("stall_before_ready")
+
+            rec = self.mod.MacAudioVideoRecorder(
+                bundle, video, 1, False, False, self.mod.CompressionConfig()
+            )
+            fake_sc = mock.Mock(returncode=0)
+            fake_sc.poll.return_value = None
+            # Shrink wait_proc timeouts via communicate wrapper so SIGINT->SIGTERM->SIGKILL runs fast.
+            orig_comm = self.mod.LaunchServicesProcess.communicate
+            def fast_comm(proc_self, timeout=None):
+                return orig_comm(proc_self, timeout=0.1 if timeout and timeout > 0.1 else timeout)
+
+            with mock.patch.object(self.mod, "NATIVE_START_TIMEOUT", 0.25), \
+                 mock.patch.object(self.mod, "resolve_native_capture", return_value=target), \
+                 mock.patch.object(self.mod.LaunchServicesProcess, "communicate", fast_comm), \
+                 mock.patch.object(subprocess, "run", side_effect=fake_run), \
+                 mock.patch.object(subprocess, "Popen", return_value=fake_sc):
+                rec.start()
+
+            self.children[0].wait(timeout=2)
+            self.assertIsNotNone(self.children[0].poll())
+            self.assertEqual(rec.backend, "screencapture")
+            self.assertFalse(video.exists())
+            self.assertFalse(seen_dirs[0].exists())
+
+    def test_launchservices_exit_after_ready_preserves_file_and_reports_rc(self):
+        with tempfile.TemporaryDirectory() as td:
+            bundle = Path(td)
+            video = bundle / "recording.mov"
+            app = bundle / "SkydiveCapture.app"
+            target = self.mod.NativeCaptureTarget(app / "Contents/MacOS/skydive-capture", app)
+            fake_run, _cmds, seen_dirs = self._spawn_via_open("exit_after_ready")
+
+            rec = self.mod.MacAudioVideoRecorder(
+                bundle, video, 1, True, False, self.mod.CompressionConfig()
+            )
+            with mock.patch.object(self.mod, "resolve_native_capture", return_value=target), \
+                 mock.patch.object(subprocess, "run", side_effect=fake_run):
+                rec.start()
+                self.children[0].wait(timeout=3)
+                self.assertFalse(rec.is_alive())
+                rc, err, mux_ok = rec.stop()
+
+            self.assertEqual(rc, 1)
+            self.assertIn("preserving written fragments", err)
+            self.assertFalse(mux_ok)
+            self.assertEqual(video.read_bytes(), b"partial-after-ready")
+            self.assertFalse(seen_dirs[0].exists())
+
+    def test_launchservices_poll_ignores_unlocked_lock_before_flock_or_pid(self):
+        with tempfile.TemporaryDirectory() as td:
+            status_dir = Path(td)
+            # Microsecond startup race: alive.lock exists from open(O_CREAT) before flock(LOCK_EX)
+            # and before pid/exit_code are published -> poll() must NOT falsely mark exited!
+            (status_dir / "alive.lock").write_bytes(b"")
+            handle = self.mod.LaunchServicesProcess(Path("/tmp/SkydiveCapture.app"), status_dir)
+            self.assertIsNone(handle.poll())
+            self.assertIsNone(handle.returncode)
+
+            # Once we actually observe alive.lock held (LOCK_EX), subsequent release DOES mark exited.
+            with mock.patch.object(handle, "_lock_held", return_value=True):
+                self.assertIsNone(handle.poll())
+            self.assertEqual(handle.poll(), 1)
+            self.assertEqual(handle.returncode, 1)
+
+            # Also verify exit_code alone marks exited when lock is not held.
+            status_dir2 = Path(td) / "s2"
+            status_dir2.mkdir()
+            (status_dir2 / "alive.lock").write_bytes(b"")
+            (status_dir2 / "exit_code").write_text("0\n", encoding="utf-8")
+            handle2 = self.mod.LaunchServicesProcess(Path("/tmp/SkydiveCapture.app"), status_dir2)
+            self.assertEqual(handle2.poll(), 0)
+
+    def test_launchservices_never_signals_unowned_or_recycled_pid(self):
+        with tempfile.TemporaryDirectory() as td:
+            status_dir = Path(td)
+            (status_dir / "alive.lock").write_bytes(b"")  # unlocked -> dead process
+            (status_dir / "pid").write_text("999999\n", encoding="utf-8")
+            handle = self.mod.LaunchServicesProcess(Path("/tmp/SkydiveCapture.app"), status_dir)
+            with mock.patch.object(os, "kill") as kill_mock:
+                with self.assertRaises(ProcessLookupError):
+                    handle.send_signal(signal.SIGINT)
+                kill_mock.assert_not_called()
+
+    def test_launchservices_open_timeout_and_nonzero_reap_running_helper_before_fallback(self):
+        real_popen = subprocess.Popen
+        for failure_kind in ("timeout", "nonzero"):
+            with self.subTest(failure_kind=failure_kind), tempfile.TemporaryDirectory() as td:
+                bundle = Path(td)
+                video = bundle / "recording.mov"
+                app = bundle / "SkydiveCapture.app"
+                target = self.mod.NativeCaptureTarget(app / "Contents/MacOS/skydive-capture", app)
+                seen_dirs: list[Path] = []
+                spawned: list[subprocess.Popen[bytes]] = []
+
+                def fake_open(cmd, **kwargs):
+                    status_dir = Path(cmd[cmd.index("--status-dir") + 1])
+                    stderr_path = Path(cmd[cmd.index("--stderr") + 1])
+                    out_path = Path(cmd[cmd.index("--output") + 1])
+                    seen_dirs.append(status_dir)
+                    self.assertTrue((status_dir / "armed").is_file())
+                    child = real_popen(
+                        [
+                            sys.executable, "-c", self._FAKE_APP_SCRIPT,
+                            "wait_for_cancel_or_sigint", str(status_dir), str(out_path), str(stderr_path),
+                        ],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    self.children.append(child)
+                    spawned.append(child)
+                    deadline = time.monotonic() + 2
+                    while time.monotonic() < deadline and not (status_dir / "pid").is_file():
+                        time.sleep(0.01)
+                    if failure_kind == "timeout":
+                        raise subprocess.TimeoutExpired(cmd, 8.0)
+                    return subprocess.CompletedProcess(cmd, 1, b"", b"open transient error")
+
+                rec = self.mod.MacAudioVideoRecorder(
+                    bundle, video, 1, False, False, self.mod.CompressionConfig()
+                )
+                fake_sc = mock.Mock(returncode=0)
+                fake_sc.poll.return_value = None
+                with mock.patch.object(self.mod, "resolve_native_capture", return_value=target), \
+                     mock.patch.object(subprocess, "run", side_effect=fake_open), \
+                     mock.patch.object(subprocess, "Popen", return_value=fake_sc) as popen_mock:
+                    rec.start()
+
+                # Helper must already be terminated before fallback started.
+                self.assertEqual(spawned[0].wait(timeout=2), 1)
+                self.assertEqual(rec.backend, "screencapture")
+                self.assertEqual(popen_mock.call_args.args[0][0], "/usr/sbin/screencapture")
+                self.assertFalse(video.exists())
+                self.assertFalse(seen_dirs[0].exists())
+
+    def test_launchservices_ready_then_exit_race_never_deletes_video(self):
+        with tempfile.TemporaryDirectory() as td:
+            bundle = Path(td)
+            video = bundle / "recording.mov"
+            video.write_bytes(b"post-ready-fragment")
+            status_dir = Path(td) / "status"
+            status_dir.mkdir()
+            (status_dir / "alive.lock").write_bytes(b"")  # unlocked -> exited
+            (status_dir / "pid").write_text("4242\n", encoding="utf-8")
+            (status_dir / "stderr.log").write_text("Capture incomplete\n", encoding="utf-8")
+            (status_dir / "exit_code").write_text("1\n", encoding="utf-8")
+            handle = self.mod.LaunchServicesProcess(Path("/tmp/SkydiveCapture.app"), status_dir)
+
+            # First read_ready_mode sees no ready file; right before poll() sees exit,
+            # Swift publishes ready_file and exits with rc=1.
+            orig_poll = handle.poll
+            def racing_poll():
+                (status_dir / "ready").write_text("READY mic=1\n", encoding="utf-8")
+                return orig_poll()
+
+            with mock.patch.object(handle, "poll", side_effect=racing_poll):
+                mode = handle.wait_ready(timeout=1.0)
+            self.assertEqual(mode, "native_mic+system_audio")
+            self.assertEqual(video.read_bytes(), b"post-ready-fragment")
+
+    def test_launchservices_timeout_then_late_ready_during_reap_preserves_video(self):
+        with tempfile.TemporaryDirectory() as td:
+            bundle = Path(td)
+            video = bundle / "recording.mov"
+            app = bundle / "SkydiveCapture.app"
+            target = self.mod.NativeCaptureTarget(app / "Contents/MacOS/skydive-capture", app)
+            fake_run, _cmds, seen_dirs = self._spawn_via_open("late_ready_on_sigint")
+
+            rec = self.mod.MacAudioVideoRecorder(
+                bundle, video, 1, True, False, self.mod.CompressionConfig()
+            )
+            with mock.patch.object(self.mod, "NATIVE_START_TIMEOUT", 0.2), \
+                 mock.patch.object(self.mod, "resolve_native_capture", return_value=target), \
+                 mock.patch.object(subprocess, "run", side_effect=fake_run), \
+                 mock.patch.object(subprocess, "Popen") as popen_mock:
+                rec.start()
+                popen_mock.assert_not_called()
+                self.assertEqual(rec.backend, "skydive-capture")
+                self.assertFalse(rec.is_alive())
+                self.assertEqual(video.read_bytes(), b"READY-JUST-IN-TIME-MOV")
+                meta = rec.metadata(*rec.stop())
+
+            self.assertEqual(meta["recorder_rc"], 0)
+            self.assertEqual(meta["mic_packets"], 5)
+            self.assertEqual(meta["system_packets"], 6)
+            self.assertEqual(video.read_bytes(), b"READY-JUST-IN-TIME-MOV")
+            self.assertFalse(seen_dirs[0].exists())
+
+    def test_launchservices_unreaped_sigkill_preserves_state_and_refuses_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            bundle = Path(td)
+            video = bundle / "recording.mov"
+            app = bundle / "SkydiveCapture.app"
+            target = self.mod.NativeCaptureTarget(app / "Contents/MacOS/skydive-capture", app)
+            seen_dirs: list[Path] = []
+
+            def fake_open(cmd, **kwargs):
+                status_dir = Path(cmd[cmd.index("--status-dir") + 1])
+                seen_dirs.append(status_dir)
+                # Simulate a live process holding pid & output that ignores even SIGKILL (D-state).
+                (status_dir / "pid").write_text("54321\n", encoding="utf-8")
+                (status_dir / "stderr.log").write_text("wedged writer\n", encoding="utf-8")
+                video.write_bytes(b"in-flight-video")
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+            timeout = subprocess.TimeoutExpired(str(app), 2.0)
+            rec = self.mod.MacAudioVideoRecorder(
+                bundle, video, 1, False, False, self.mod.CompressionConfig()
+            )
+            with mock.patch.object(self.mod, "NATIVE_START_TIMEOUT", 0.05), \
+                 mock.patch.object(self.mod, "resolve_native_capture", return_value=target), \
+                 mock.patch.object(subprocess, "run", side_effect=fake_open), \
+                 mock.patch.object(self.mod.LaunchServicesProcess, "_lock_held", return_value=True), \
+                 mock.patch.object(self.mod.LaunchServicesProcess, "send_signal"), \
+                 mock.patch.object(self.mod.LaunchServicesProcess, "communicate", side_effect=[timeout, timeout, timeout]), \
+                 mock.patch.object(subprocess, "Popen") as popen_mock:
+                with self.assertRaisesRegex(RuntimeError, "failed to exit after SIGKILL"):
+                    rec.start()
+
+            # Must refuse fallback, keep video file intact, and keep status_dir with cancel sentinel!
+            popen_mock.assert_not_called()
+            self.assertEqual(video.read_bytes(), b"in-flight-video")
+            self.assertTrue(seen_dirs[0].exists())
+            self.assertTrue((seen_dirs[0] / "cancel").is_file())
+            self.assertFalse((seen_dirs[0] / "armed").exists())
+            shutil.rmtree(seen_dirs[0], ignore_errors=True)
+
+            # Also verify stop() preserves status_dir when final SIGKILL times out.
+            stop_status = Path(td) / "stop-status"
+            stop_status.mkdir()
+            (stop_status / "pid").write_text("54322\n", encoding="utf-8")
+            handle = self.mod.LaunchServicesProcess(app, stop_status)
+            rec2 = self.mod.MacAudioVideoRecorder(
+                bundle, bundle / "other.mov", 1, False, False, self.mod.CompressionConfig()
+            )
+            rec2.backend = "skydive-capture"
+            rec2.launch_mode = "launchservices"
+            rec2.rec_proc = handle
+            with mock.patch.object(handle, "_lock_held", return_value=True), \
+                 mock.patch.object(handle, "send_signal"), \
+                 mock.patch.object(handle, "communicate", side_effect=[timeout, timeout, timeout]):
+                rc, _err, mux_ok = rec2.stop()
+            self.assertIsNone(rc)
+            self.assertFalse(mux_ok)
+            self.assertTrue(stop_status.exists())
 
 
 class FallbackSyncTests(unittest.TestCase):

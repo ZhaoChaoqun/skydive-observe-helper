@@ -7,8 +7,63 @@ func report(_ text: String) {
     FileHandle.standardError.write(Data((text + "\n").utf8))
 }
 
+/// Out-of-band handshake channel used when LaunchServices launches SkydiveCapture.app
+/// without parent-child pipes or waitpid ownership.
+final class StatusChannel: @unchecked Sendable {
+    private let dir: URL
+    private let lockFD: Int32
+
+    init(directory: URL) throws {
+        dir = directory
+        let lockPath = dir.appendingPathComponent("alive.lock").path
+        let fd = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, S_IRUSR | S_IWUSR)
+        guard fd >= 0 else {
+            throw CaptureError("Cannot open status lock \(lockPath): errno=\(errno)")
+        }
+        guard flock(fd, LOCK_EX) == 0 else {
+            let err = errno
+            close(fd)
+            throw CaptureError("Cannot lock status file \(lockPath): errno=\(err)")
+        }
+        lockFD = fd
+        try writeAtomically("\(getpid())\n", name: "pid")
+    }
+
+    deinit {
+        if lockFD >= 0 { close(lockFD) }
+    }
+
+    /// True once the launcher writes `cancel` or withdraws `armed` (including after status_dir removal).
+    var isCancelled: Bool {
+        let fm = FileManager.default
+        let cancelPath = dir.appendingPathComponent("cancel").path
+        let armedPath = dir.appendingPathComponent("armed").path
+        return fm.fileExists(atPath: cancelPath) || !fm.fileExists(atPath: armedPath)
+    }
+
+    func writeReady(_ line: String) {
+        try? writeAtomically(line, name: "ready")
+    }
+
+    func writeExitCode(_ code: Int32) {
+        try? writeAtomically("\(code)\n", name: "exit_code")
+    }
+
+    private func writeAtomically(_ text: String, name: String) throws {
+        let dest = dir.appendingPathComponent(name)
+        let tmp = dir.appendingPathComponent(".\(name).tmp.\(getpid())")
+        try Data(text.utf8).write(to: tmp, options: [])
+        guard rename(tmp.path, dest.path) == 0 else {
+            let err = errno
+            unlink(tmp.path)
+            throw CaptureError("Cannot publish status file \(name): errno=\(err)")
+        }
+    }
+}
+
 struct Options {
     let output: URL
+    var statusDir: URL?
     var display = 1
     var width = 1440
     var fps = 12
@@ -18,14 +73,38 @@ struct Options {
     var audio = true
     var clicks = false
 
+    static func peekStatusDir(in arguments: [String]) -> URL? {
+        var args = arguments.makeIterator()
+        var found: URL?
+        while let flag = args.next() {
+            switch flag {
+            case "--status-dir":
+                if let raw = args.next(), !raw.isEmpty {
+                    found = URL(fileURLWithPath: raw)
+                }
+            case "--output", "--codec", "--display", "--width", "--fps", "--quality", "--audio-bitrate":
+                _ = args.next()
+            default:
+                continue
+            }
+        }
+        return found
+    }
+
     init(arguments: [String]) throws {
         var args = arguments.makeIterator()
         var path: String?
         while let flag = args.next() {
             switch flag {
+            case let arg where arg.hasPrefix("-psn_"): continue
             case "--no-mic": audio = false
             case "--show-clicks": clicks = true
             case "--output": path = args.next()
+            case "--status-dir":
+                guard let dir = args.next(), !dir.isEmpty else {
+                    throw CaptureError("Missing value for --status-dir")
+                }
+                statusDir = URL(fileURLWithPath: dir)
             case "--codec":
                 switch args.next() {
                 case "h264": codec = .h264
@@ -62,6 +141,7 @@ final class Recorder: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Sen
     private let configuration: SCStreamConfiguration
     private let movie: Movie
     private let followMic: Bool
+    private let status: StatusChannel?
     private var stream: SCStream!
     private var signals: [DispatchSourceSignal] = []
     private var timer: DispatchSourceTimer?
@@ -79,10 +159,24 @@ final class Recorder: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Sen
         CFRunLoopRun()
     }
 
+    private static func terminate(_ code: Int32, status: StatusChannel?) -> Never {
+        status?.writeExitCode(code)
+        Darwin.exit(code)
+    }
+
     @MainActor
     private static func run() async {
+        var status: StatusChannel?
         do {
-            let options = try Options(arguments: Array(CommandLine.arguments.dropFirst()))
+            let rawArgs = Array(CommandLine.arguments.dropFirst())
+            if let dir = Options.peekStatusDir(in: rawArgs) {
+                let channel = try StatusChannel(directory: dir)
+                status = channel
+                if channel.isCancelled {
+                    throw CaptureError("Capture cancelled before startup")
+                }
+            }
+            let options = try Options(arguments: rawArgs)
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             // Match screencapture -D: the main screen is always number 1.
             let mainID = CGMainDisplayID()
@@ -94,23 +188,29 @@ final class Recorder: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Sen
                 mic = await AVCaptureDevice.requestAccess(for: .audio)
                 if !mic { report("Microphone permission unavailable; recording system audio only") }
             }
-            let recorder = try Recorder(options, display: displays[options.display - 1], allowMic: mic)
+            if status?.isCancelled == true {
+                throw CaptureError("Capture cancelled before writer init")
+            }
+            let recorder = try Recorder(
+                options, display: displays[options.display - 1], allowMic: mic, status: status
+            )
             let result = await withCheckedContinuation { waiter in
                 recorder.queue.async {
                     recorder.waiter = waiter
                     recorder.start()
                 }
             }
-            withExtendedLifetime(recorder) { exit(result) }
+            withExtendedLifetime((recorder, status)) { terminate(result, status: status) }
         } catch {
             report("Capture startup: \(error)")
-            exit(1)
+            terminate(1, status: status)
         }
     }
 
     private var waiter: CheckedContinuation<Int32, Never>?
 
-    init(_ options: Options, display: SCDisplay, allowMic: Bool) throws {
+    init(_ options: Options, display: SCDisplay, allowMic: Bool, status: StatusChannel? = nil) throws {
+        self.status = status
         let filter = SCContentFilter(display: display, excludingWindows: [])
         let config = SCStreamConfiguration()
         let size = filter.contentRect.size
@@ -140,6 +240,11 @@ final class Recorder: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Sen
     }
 
     private func start() {
+        if status?.isCancelled == true {
+            stopTime = now
+            fail(CaptureError("Capture cancelled before startCapture"))
+            return
+        }
         if followMic {
             microphone = Microphone(queue: queue) { [weak self] sample, pts in
                 guard let self, !self.draining, !self.finishing else { return }
@@ -152,6 +257,10 @@ final class Recorder: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Sen
             queue.async { [self] in
                 guard !finishing, stopTime == nil else { return }
                 if let error { fail(error); return }
+                if status?.isCancelled == true {
+                    fail(CaptureError("Capture cancelled during startCapture"))
+                    return
+                }
                 installControls()
             }
         }
@@ -188,7 +297,9 @@ final class Recorder: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Sen
             } else if !announced, movie.ready,
                       !followMic || movie.micPackets > 0 || time.seconds >= micDeadline {
                 let mode = configuration.capturesAudio ? (movie.micPackets > 0 ? "mic=1" : "mic=0") : "silent"
-                FileHandle.standardOutput.write(Data("READY \(mode)\n".utf8))
+                let line = "READY \(mode)\n"
+                status?.writeReady(line)
+                FileHandle.standardOutput.write(Data(line.utf8))
                 announced = true
             }
         } catch { fail(error) }

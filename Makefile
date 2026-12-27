@@ -9,17 +9,18 @@ build-probes:
 	swiftc -O skydive-trace/probe/sdoverlay.swift -o skydive-trace/probe/sdoverlay
 
 CAPTURE := macos/skydive-capture
+CAPTURE_APP := .build/SkydiveCapture.app
+CAPTURE_LINK := .build/skydive-capture
+INSTALL_APP := $(HOME)/Applications/SkydiveCapture.app
 CAPTURE_FLAGS := -target $(shell uname -m)-apple-macosx15.0 -parse-as-library -warnings-as-errors
 ifeq ($(shell uname -s),Darwin)
 NATIVE_CAPTURE := $(shell test "$$(sw_vers -productVersion | cut -d. -f1)" -ge 15 && echo yes)
 endif
 
-build-capture: .build/skydive-capture
+build-capture: $(CAPTURE_LINK)
 
-.build/skydive-capture: $(wildcard $(CAPTURE)/*.swift) $(CAPTURE)/Info.plist Makefile
-	mkdir -p .build
-	swiftc $(CAPTURE_FLAGS) -O $(CAPTURE)/*.swift -o $@ \
-		-Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker $(CAPTURE)/Info.plist
+$(CAPTURE_LINK): $(wildcard $(CAPTURE)/*.swift) $(CAPTURE)/Info.plist Makefile
+	python3 bin/skydive-auto-record build-capture --force --app-path "$(CAPTURE_APP)" --compat-link "$(CAPTURE_LINK)"
 
 test-capture: build-capture
 	swiftc $(CAPTURE_FLAGS) $(CAPTURE)/AudioTimeline.swift tests/AudioTimelineTests.swift -o .build/audio-tests
@@ -32,6 +33,7 @@ install: build-probes $(if $(NATIVE_CAPTURE),build-capture)
 	mkdir -p "$(LOCAL_BIN)"
 	ln -sf "$(REPO_DIR)/bin/skydive-auto-record" "$(LOCAL_BIN)/skydive-auto-record"
 	ln -sf "$(REPO_DIR)/bin/skydive-replay" "$(LOCAL_BIN)/skydive-replay"
+	$(if $(NATIVE_CAPTURE),python3 bin/skydive-auto-record build-capture --app-path "$(CAPTURE_APP)" --compat-link "$(CAPTURE_LINK)" --install-app "$(INSTALL_APP)")
 	@echo "Installed symlink: $(LOCAL_BIN)/skydive-replay -> $(REPO_DIR)/bin/skydive-replay"
 	@echo "Installed symlink: $(LOCAL_BIN)/skydive-auto-record -> $(REPO_DIR)/bin/skydive-auto-record"
 
@@ -56,6 +58,6 @@ status:
 	./bin/skydive-auto-record status
 
 clean:
-	rm -f .build/skydive-capture .build/audio-tests
+	rm -rf .build/SkydiveCapture.app .build/skydive-capture .build/audio-tests
 	rm -f skydive-trace/probe/sdprobe skydive-trace/probe/sdoverlay
 	find . -type d -name __pycache__ -prune -exec rm -rf {} +
