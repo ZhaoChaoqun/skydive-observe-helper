@@ -70,6 +70,7 @@ DEFAULT_RECORD_MAX_GB = 3.0
 NATIVE_START_TIMEOUT = 8.0
 BUNDLE_DIR_PREFIXES = ("auto-", "copilot-auto-")
 CAPTURE_APP_NAME = "SkydiveCapture.app"
+CAPTURE_BUNDLE_ID = "com.skydive.observe.capture"
 CAPTURE_EXEC_NAME = "skydive-capture"
 DEFAULT_INSTALL_APP = Path(os.path.expanduser(f"~/Applications/{CAPTURE_APP_NAME}"))
 LSREGISTER_BIN = Path(
@@ -567,6 +568,12 @@ class SigningIdentity(NamedTuple):
     identity: str
     label: str
     adhoc: bool = False
+    cn: str | None = None
+
+
+class BundleSignature(NamedTuple):
+    adhoc: bool
+    authority: str | None = None
 
 
 class NativeCaptureTarget(NamedTuple):
@@ -611,7 +618,7 @@ def list_codesigning_identities() -> list[tuple[str, str]]:
     return parse_codesigning_identities(res.stdout)
 
 
-def existing_bundle_signing_authority(app_bundle: Path | None) -> str | None:
+def inspect_bundle_signature(app_bundle: Path | None) -> BundleSignature | None:
     if app_bundle is None or not (app_bundle / "Contents" / "_CodeSignature").is_dir():
         return None
     codesign = find_media_tool("codesign")
@@ -630,17 +637,42 @@ def existing_bundle_signing_authority(app_bundle: Path | None) -> str | None:
         return None
     if res.returncode != 0:
         return None
+    adhoc = False
+    authority: str | None = None
     for line in res.stderr.splitlines():
-        if line.startswith("Authority="):
-            authority = line.partition("=")[2].strip()
-            return authority or None
+        if line.startswith("Signature=adhoc") or "flags=0x2(adhoc)" in line:
+            adhoc = True
+        elif authority is None and line.startswith("Authority="):
+            authority = line.partition("=")[2].strip() or None
+    if authority is not None:
+        return BundleSignature(adhoc=False, authority=authority)
+    if adhoc:
+        return BundleSignature(adhoc=True, authority=None)
     return None
+
+
+def existing_bundle_signing_authority(app_bundle: Path | None) -> str | None:
+    sig = inspect_bundle_signature(app_bundle)
+    return sig.authority if sig is not None and not sig.adhoc else None
+
+
+def _signature_matches(current: BundleSignature | None, desired: SigningIdentity) -> bool:
+    if current is None:
+        return False
+    if desired.adhoc:
+        return current.adhoc
+    if current.adhoc or not current.authority:
+        return False
+    if desired.cn is not None:
+        return current.authority == desired.cn
+    return current.authority == desired.identity
 
 
 def select_signing_identity(
     env: Mapping[str, str] | None = None,
     *,
     existing_app: Path | None = None,
+    existing_apps: Sequence[Path] = (),
     identities: Sequence[tuple[str, str]] | None = None,
 ) -> SigningIdentity:
     """Pick a stable code-signing SHA-1 (avoiding ambiguous CNs), falling back to adhoc `-`."""
@@ -649,24 +681,31 @@ def select_signing_identity(
     if override:
         if override == "-":
             return SigningIdentity("-", "adhoc (-)", adhoc=True)
+        avail = list_codesigning_identities() if identities is None else list(identities)
         if _SHA1_RE.fullmatch(override):
             sha1 = override.upper()
-            return SigningIdentity(sha1, sha1, adhoc=False)
-        avail = list_codesigning_identities() if identities is None else list(identities)
+            matched_cn = next((name for s, name in avail if s == sha1), None)
+            unique_cn = (
+                matched_cn
+                if matched_cn and sum(1 for _, n in avail if n == matched_cn) == 1
+                else None
+            )
+            label = f"{matched_cn} ({sha1[:8]})" if matched_cn else sha1
+            return SigningIdentity(sha1, label, adhoc=False, cn=unique_cn)
         exact = sorted(
             (item for item in avail if item[1].lower() == override.lower()),
             key=lambda item: item[0],
         )
         if exact:
             sha1, name = exact[0]
-            return SigningIdentity(sha1, f"{name} ({sha1[:8]})", adhoc=False)
+            return SigningIdentity(sha1, f"{name} ({sha1[:8]})", adhoc=False, cn=name)
         partial = sorted(
             (item for item in avail if override.lower() in item[1].lower()),
             key=lambda item: (item[1].lower(), item[0]),
         )
         if partial:
             sha1, name = partial[0]
-            return SigningIdentity(sha1, f"{name} ({sha1[:8]})", adhoc=False)
+            return SigningIdentity(sha1, f"{name} ({sha1[:8]})", adhoc=False, cn=name)
         return SigningIdentity(override, override, adhoc=False)
 
     if _parse_bool_env(source_env.get("CI"), False) or _parse_bool_env(
@@ -683,23 +722,68 @@ def select_signing_identity(
     if not candidates:
         return SigningIdentity("-", "adhoc (-, no signing identity)", adhoc=True)
 
-    existing_authority = existing_bundle_signing_authority(existing_app)
-    if existing_authority:
-        preserved = sorted(
-            (item for item in candidates if item[1] == existing_authority),
-            key=lambda item: item[0],
-        )
-        if preserved:
-            sha1, name = preserved[0]
-            return SigningIdentity(sha1, f"{name} ({sha1[:8]})", adhoc=False)
+    probe_apps: list[Path] = []
+    if existing_apps:
+        probe_apps.extend(existing_apps)
+    if existing_app is not None and existing_app not in probe_apps:
+        probe_apps.append(existing_app)
+    for probe_app in probe_apps:
+        existing_authority = existing_bundle_signing_authority(probe_app)
+        if existing_authority:
+            preserved = sorted(
+                (item for item in candidates if item[1] == existing_authority),
+                key=lambda item: item[0],
+            )
+            if preserved:
+                sha1, name = preserved[0]
+                return SigningIdentity(sha1, f"{name} ({sha1[:8]})", adhoc=False, cn=name)
 
     candidates.sort(key=lambda item: (item[1].lower(), item[0]))
     sha1, name = candidates[0]
-    return SigningIdentity(sha1, f"{name} ({sha1[:8]})", adhoc=False)
+    return SigningIdentity(sha1, f"{name} ({sha1[:8]})", adhoc=False, cn=name)
+
+
+def _validate_capture_app_target(target: Path, *, require_exists: bool = False) -> None:
+    """Fail-closed validation ensuring target is a safe SkydiveCapture .app bundle path."""
+    if os.path.islink(target):
+        raise RuntimeError(f"Refusing symlink .app target: {target}")
+    name = target.name
+    if not name or name in (".", "..") or target.parent == target:
+        raise RuntimeError(f"Refusing invalid .app target path: {target}")
+    if target.suffix != ".app" or len(name) <= len(".app"):
+        raise RuntimeError(f"Refusing non-.app target path: {target}")
+
+    exists = os.path.lexists(target)
+    if not exists:
+        if require_exists:
+            raise RuntimeError(f"Capture app bundle not found: {target}")
+        return
+    if not target.is_dir():
+        raise RuntimeError(f"Refusing to overwrite non-directory target: {target}")
+    contents = target / "Contents"
+    plist_path = contents / "Info.plist"
+    if os.path.islink(contents) or os.path.islink(plist_path) or not plist_path.is_file():
+        raise RuntimeError(
+            f"Refusing to overwrite {target}: missing or invalid Contents/Info.plist"
+        )
+    try:
+        with open(plist_path, "rb") as f:
+            info = plistlib.load(f)
+    except (OSError, plistlib.InvalidFileException, ValueError) as exc:
+        raise RuntimeError(
+            f"Refusing to overwrite {target}: unreadable Info.plist ({exc})"
+        ) from exc
+    bundle_id = info.get("CFBundleIdentifier") if isinstance(info, dict) else None
+    if bundle_id != CAPTURE_BUNDLE_ID:
+        raise RuntimeError(
+            f"Refusing to overwrite {target}: CFBundleIdentifier is {bundle_id!r}, "
+            f"expected {CAPTURE_BUNDLE_ID!r}"
+        )
 
 
 def _atomic_replace_dir(staged: Path, target: Path) -> None:
     """Atomically swap a staged .app bundle directory over target on the same filesystem."""
+    _validate_capture_app_target(target)
     if not os.path.lexists(target):
         os.rename(staged, target)
         return
@@ -806,13 +890,21 @@ def build_native_capture_app(
     compat_link: Path | None = None,
     force: bool = False,
     env: Mapping[str, str] | None = None,
-    existing_signing_app: Path | None = None,
+    existing_signing_apps: Sequence[Path] | None = None,
 ) -> SigningIdentity | None:
     """Build, code-sign, verify, and atomically publish SkydiveCapture.app."""
+    _validate_capture_app_target(app_bundle)
     swift = sorted(source.glob("*.swift"))
     plist = source / "Info.plist"
     if not swift or not plist.is_file():
         raise RuntimeError(f"Missing Swift sources or Info.plist under {source}")
+
+    probe_apps = (
+        tuple(existing_signing_apps)
+        if existing_signing_apps is not None
+        else (app_bundle,)
+    )
+    signing = select_signing_identity(env, existing_apps=probe_apps)
 
     exe = app_bundle / "Contents" / "MacOS" / CAPTURE_EXEC_NAME
     bundle_plist = app_bundle / "Contents" / "Info.plist"
@@ -826,8 +918,9 @@ def build_native_capture_app(
     ):
         latest_input = max(path.stat().st_mtime_ns for path in [*swift, plist])
         if min(exe.stat().st_mtime_ns, bundle_plist.stat().st_mtime_ns) >= latest_input:
-            _ensure_compat_link(app_bundle, compat_link)
-            return None
+            if _signature_matches(inspect_bundle_signature(app_bundle), signing):
+                _ensure_compat_link(app_bundle, compat_link)
+                return None
 
     compiler = find_media_tool("swiftc")
     if not compiler:
@@ -880,10 +973,6 @@ def build_native_capture_app(
         ):
             raise RuntimeError(f"swiftc build failed: {result.stderr[-500:]}")
 
-        signing = select_signing_identity(
-            env,
-            existing_app=existing_signing_app if existing_signing_app is not None else app_bundle,
-        )
         sign_res = subprocess.run(
             [codesign, "--force", "--deep", "--sign", signing.identity, str(staged_app)],
             stdin=subprocess.DEVNULL,
@@ -918,9 +1007,10 @@ def install_native_capture_app(
     source_app: Path, dest_app: Path = DEFAULT_INSTALL_APP
 ) -> Path:
     """Atomically install/update SkydiveCapture.app into a stable user Applications folder."""
+    _validate_capture_app_target(source_app, require_exists=True)
+    _validate_capture_app_target(dest_app)
     exe = source_app / "Contents" / "MacOS" / CAPTURE_EXEC_NAME
-    plist = source_app / "Contents" / "Info.plist"
-    if not (source_app.is_dir() and exe.is_file() and plist.is_file()):
+    if not exe.is_file():
         raise RuntimeError(f"Invalid capture app bundle: {source_app}")
     codesign = find_media_tool("codesign")
     dest_app.parent.mkdir(parents=True, exist_ok=True)
@@ -967,7 +1057,7 @@ def _refresh_native_capture(
             source,
             target_app,
             compat_link=link_path,
-            existing_signing_app=target_app if target_app.is_dir() else DEFAULT_INSTALL_APP,
+            existing_signing_apps=(DEFAULT_INSTALL_APP, target_app),
         )
         if signing is not None and signing.adhoc:
             log(f"WARN {target_app.name} signed with {signing.label}; TCC grants may reset across rebuilds")
@@ -1088,6 +1178,14 @@ class LaunchServicesProcess:
         self._cleaned = False
 
     @property
+    def armed_file(self) -> Path:
+        return self.status_dir / "armed"
+
+    @property
+    def cancel_file(self) -> Path:
+        return self.status_dir / "cancel"
+
+    @property
     def pid_file(self) -> Path:
         return self.status_dir / "pid"
 
@@ -1106,6 +1204,36 @@ class LaunchServicesProcess:
     @property
     def stderr_file(self) -> Path:
         return self.status_dir / "stderr.log"
+
+    def arm(self) -> None:
+        self.armed_file.write_text("1\n", encoding="utf-8")
+
+    def request_cancel(self) -> None:
+        try:
+            tmp = self.status_dir / f".cancel.tmp.{os.getpid()}"
+            tmp.write_text("1\n", encoding="utf-8")
+            os.replace(tmp, self.cancel_file)
+        except OSError:
+            pass
+        _unlink_quiet(self.armed_file)
+
+    def read_ready_mode(self) -> str | None:
+        if not self.ready_file.is_file():
+            return None
+        try:
+            lines = self.ready_file.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return None
+        mode = _READY_MODES.get(lines[0] if lines else "")
+        if mode is None:
+            raise ValueError("invalid skydive-capture READY")
+        return mode
+
+    def read_ready_mode_safe(self) -> str | None:
+        try:
+            return self.read_ready_mode()
+        except ValueError:
+            return None
 
     def _read_pid(self) -> int | None:
         if self.pid is not None:
@@ -1153,12 +1281,12 @@ class LaunchServicesProcess:
         if self.returncode is not None:
             return self.returncode
         self._read_pid()
+        held = self._lock_held()
         if self.pid is None:
-            if self.exit_code_file.is_file():
+            if held is False or (held is None and self.exit_code_file.is_file()):
                 self.returncode = self._read_exit_code()
                 return self.returncode
             return None
-        held = self._lock_held()
         if held is False:
             self.returncode = self._read_exit_code()
             return self.returncode
@@ -1176,18 +1304,19 @@ class LaunchServicesProcess:
         deadline = time.monotonic() + timeout
         while True:
             self._read_pid()
-            if self.ready_file.is_file():
-                try:
-                    lines = self.ready_file.read_text(encoding="utf-8").splitlines()
-                except OSError:
-                    lines = []
-                mode = _READY_MODES.get(lines[0] if lines else "")
-                if mode is None:
-                    raise ValueError("invalid skydive-capture READY")
+            mode = self.read_ready_mode()
+            if mode is not None:
                 return mode
             if self.poll() is not None:
+                # Re-check ready_file after observing exit to close the ready-then-exit race.
+                mode = self.read_ready_mode()
+                if mode is not None:
+                    return mode
                 raise ValueError("skydive-capture missing READY")
             if time.monotonic() >= deadline:
+                mode = self.read_ready_mode()
+                if mode is not None:
+                    return mode
                 raise TimeoutError("skydive-capture READY timeout")
             time.sleep(0.02)
 
@@ -1220,7 +1349,7 @@ class LaunchServicesProcess:
                 self._stderr_bytes = self._read_stderr_bytes()
                 return b"", self._stderr_bytes
             if deadline is not None and time.monotonic() >= deadline:
-                if self._read_pid() is None:
+                if self._read_pid() is None and self._lock_held() is not True:
                     self.returncode = self._read_exit_code()
                     self._stderr_bytes = self._read_stderr_bytes()
                     return b"", self._stderr_bytes
@@ -2002,9 +2131,17 @@ class MacAudioVideoRecorder:
         try:
             mode = _wait_native_ready(proc)
         except (OSError, ValueError) as exc:
-            # Only discard our own pre-READY file, and only after the writer is gone.
+            # Only discard our own pre-READY file, and only after confirming the writer exited.
             self._interrupt(proc)
-            rc, err = self._wait_proc(proc, timeout=2)
+            rc, err, exited = self._reap_proc(proc, timeout=2)
+            if not exited:
+                log(
+                    f"ERROR {exc}; skydive-capture pid={proc.pid} failed to exit after SIGKILL; "
+                    "preserving output and aborting fallback"
+                )
+                raise RuntimeError(
+                    f"skydive-capture pid={proc.pid} failed to exit after SIGKILL"
+                ) from exc
             self.video_path.unlink(missing_ok=True)
             log(f"WARN {exc} (rc={rc}, {err}); using screencapture")
             return False
@@ -2015,9 +2152,55 @@ class MacAudioVideoRecorder:
         self.audio_mode = mode
         return True
 
+    def _abort_launchservices_start(
+        self,
+        handle: LaunchServicesProcess,
+        reason: str,
+        *,
+        wait_if_unseen: bool = True,
+    ) -> bool:
+        """Cancel and reap an aborted LaunchServices start; never fall back if a writer stays live."""
+        handle.request_cancel()
+        self._interrupt(handle)
+        has_process = handle._read_pid() is not None or handle._lock_held() is True
+        if not wait_if_unseen and not has_process:
+            handle.cleanup()
+            log(f"WARN {reason}; using screencapture")
+            return False
+        reap_timeout = 2.0 if has_process else 0.25
+        rc, err, exited = self._reap_proc(
+            handle, timeout=reap_timeout, cleanup_on_exit=False
+        )
+        if not exited:
+            log(
+                f"ERROR {reason}; {handle.app_bundle.name} pid={handle.pid} failed to exit after SIGKILL; "
+                f"preserving {handle.status_dir} and {self.video_path}, aborting fallback"
+            )
+            raise RuntimeError(
+                f"{handle.app_bundle.name} pid={handle.pid} failed to exit after SIGKILL"
+            )
+        # Re-check ready_file AFTER confirming process exit and BEFORE deleting status_dir.
+        late_ready = handle.read_ready_mode_safe()
+        handle.cleanup()
+        if late_ready is not None:
+            self.rec_proc = handle
+            self.backend = "skydive-capture"
+            self.launch_mode = "launchservices"
+            self.use_external_mic = False
+            self.audio_mode = late_ready
+            log(
+                f"WARN {reason}, but READY was published before exit (rc={rc}, {err}); "
+                "preserving native recording"
+            )
+            return True
+        self.video_path.unlink(missing_ok=True)
+        log(f"WARN {reason} (rc={rc}, {err}); using screencapture")
+        return False
+
     def _start_native_app(self, app_bundle: Path) -> bool:
         status_dir = Path(tempfile.mkdtemp(prefix="skydive-capture-"))
         handle = LaunchServicesProcess(app_bundle, status_dir)
+        handle.arm()
         capture_args = build_native_capture_args(
             self.video_path, self.display, self.compression_config,
             with_mic=self.with_mic, show_clicks=self.show_clicks,
@@ -2031,27 +2214,29 @@ class MacAudioVideoRecorder:
                 stderr=subprocess.PIPE,
                 timeout=NATIVE_START_TIMEOUT,
             )
-        except (OSError, subprocess.SubprocessError) as exc:
-            handle.cleanup()
-            log(f"WARN failed to launch {app_bundle.name} via open ({exc}); using screencapture")
-            return False
+        except OSError as exc:
+            return self._abort_launchservices_start(
+                handle,
+                f"failed to launch {app_bundle.name} via open ({exc})",
+                wait_if_unseen=False,
+            )
+        except subprocess.SubprocessError as exc:
+            return self._abort_launchservices_start(
+                handle,
+                f"failed to launch {app_bundle.name} via open ({exc})",
+                wait_if_unseen=True,
+            )
         if launched.returncode != 0:
             open_err = (launched.stderr or b"").decode("utf-8", "replace").strip()
-            handle.cleanup()
-            log(
-                f"WARN open failed for {app_bundle.name} "
-                f"(rc={launched.returncode}, {open_err}); using screencapture"
+            return self._abort_launchservices_start(
+                handle,
+                f"open failed for {app_bundle.name} (open_rc={launched.returncode}, {open_err})",
+                wait_if_unseen=True,
             )
-            return False
         try:
             mode = handle.wait_ready(timeout=NATIVE_START_TIMEOUT)
         except (OSError, ValueError) as exc:
-            # Only discard our own pre-READY file, and only after the writer is gone.
-            self._interrupt(handle)
-            rc, err = self._wait_proc(handle, timeout=2)
-            self.video_path.unlink(missing_ok=True)
-            log(f"WARN {exc} (rc={rc}, {err}); using screencapture")
-            return False
+            return self._abort_launchservices_start(handle, str(exc), wait_if_unseen=True)
         self.rec_proc = handle
         self.backend = "skydive-capture"
         self.launch_mode = "launchservices"
@@ -2160,41 +2345,61 @@ class MacAudioVideoRecorder:
             self.audio_mode = "native_system_audio" if system else "none"
 
     @staticmethod
-    def _wait_proc(
-        proc: subprocess.Popen[bytes] | LaunchServicesProcess | None, timeout: float
-    ) -> tuple[int | None, str]:
+    def _reap_proc(
+        proc: subprocess.Popen[bytes] | LaunchServicesProcess | None,
+        timeout: float,
+        *,
+        cleanup_on_exit: bool = True,
+    ) -> tuple[int | None, str, bool]:
         if proc is None:
-            return None, ""
+            return None, "", True
         stderr_bytes: bytes = b""
+        exited = True
         try:
+            _, stderr_bytes = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
             try:
-                _, stderr_bytes = proc.communicate(timeout=timeout)
+                _, stderr_bytes = proc.communicate(timeout=4)
             except subprocess.TimeoutExpired:
-                proc.terminate()
+                proc.kill()
                 try:
-                    _, stderr_bytes = proc.communicate(timeout=4)
+                    _, stderr_bytes = proc.communicate(timeout=2)
                 except subprocess.TimeoutExpired:
-                    proc.kill()
-                    try:
-                        _, stderr_bytes = proc.communicate(timeout=2)
-                    except subprocess.TimeoutExpired:
-                        stderr_bytes = b""
-            return proc.returncode, (stderr_bytes or b"").decode("utf-8", "replace").strip()
-        finally:
-            if isinstance(proc, LaunchServicesProcess):
-                proc.cleanup()
+                    exited = proc.poll() is not None
+                    stderr_bytes = (
+                        proc._read_stderr_bytes()
+                        if isinstance(proc, LaunchServicesProcess)
+                        else b""
+                    )
+        if exited and cleanup_on_exit and isinstance(proc, LaunchServicesProcess):
+            proc.cleanup()
+        rc = proc.returncode if exited else None
+        return rc, (stderr_bytes or b"").decode("utf-8", "replace").strip(), exited
+
+    @classmethod
+    def _wait_proc(
+        cls, proc: subprocess.Popen[bytes] | LaunchServicesProcess | None, timeout: float
+    ) -> tuple[int | None, str]:
+        rc, err, _exited = cls._reap_proc(proc, timeout)
+        return rc, err
 
     def stop(self) -> tuple[int | None, str, bool]:
         # End alignment assumes a shared stop instant, not a shared finalization time.
         rec_exited_early = self.rec_proc is not None and not self._interrupt(self.rec_proc)
         mic_exited_early = self.mic_proc is not None and not self._interrupt(self.mic_proc)
-        rec_rc, err_text = self._wait_proc(self.rec_proc, timeout=12)
+        rec_rc, err_text, rec_exited = self._reap_proc(self.rec_proc, timeout=12)
+        if self.rec_proc is not None and not rec_exited:
+            log(
+                f"ERROR {self.backend} pid={self.rec_proc.pid} did not exit after SIGKILL; "
+                "preserving status dir and partial recording"
+            )
         if self.backend == "skydive-capture":
             self._update_native_audio(err_text)
             self.mic_lead_ms = 0 if self.audio_mode.startswith("native_mic") else None
             # Both native codecs write a final MOV directly, without a second mux.
             try:
-                written = rec_rc == 0 and self.video_path.stat().st_size > 0
+                written = rec_exited and rec_rc == 0 and self.video_path.stat().st_size > 0
             except OSError:
                 written = False
             self.video_compressed = written and self.compression_config.enabled
@@ -3272,13 +3477,12 @@ def cmd_build_capture(args: argparse.Namespace) -> int:
         else app_bundle.parent / CAPTURE_EXEC_NAME
     )
     try:
-        existing_sig_app = app_bundle if app_bundle.is_dir() else DEFAULT_INSTALL_APP
         signing = build_native_capture_app(
             source,
             app_bundle,
             compat_link=compat_link,
             force=args.force,
-            existing_signing_app=existing_sig_app,
+            existing_signing_apps=(DEFAULT_INSTALL_APP, app_bundle),
         )
         if signing is not None:
             print(f"Built signed app bundle: {app_bundle} (identity={signing.label})")

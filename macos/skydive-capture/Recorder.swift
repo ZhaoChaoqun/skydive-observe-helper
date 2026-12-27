@@ -33,6 +33,14 @@ final class StatusChannel: @unchecked Sendable {
         if lockFD >= 0 { close(lockFD) }
     }
 
+    /// True once the launcher writes `cancel` or withdraws `armed` (including after status_dir removal).
+    var isCancelled: Bool {
+        let fm = FileManager.default
+        let cancelPath = dir.appendingPathComponent("cancel").path
+        let armedPath = dir.appendingPathComponent("armed").path
+        return fm.fileExists(atPath: cancelPath) || !fm.fileExists(atPath: armedPath)
+    }
+
     func writeReady(_ line: String) {
         try? writeAtomically(line, name: "ready")
     }
@@ -162,7 +170,11 @@ final class Recorder: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Sen
         do {
             let rawArgs = Array(CommandLine.arguments.dropFirst())
             if let dir = Options.peekStatusDir(in: rawArgs) {
-                status = try StatusChannel(directory: dir)
+                let channel = try StatusChannel(directory: dir)
+                status = channel
+                if channel.isCancelled {
+                    throw CaptureError("Capture cancelled before startup")
+                }
             }
             let options = try Options(arguments: rawArgs)
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
@@ -175,6 +187,9 @@ final class Recorder: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Sen
             if options.audio {
                 mic = await AVCaptureDevice.requestAccess(for: .audio)
                 if !mic { report("Microphone permission unavailable; recording system audio only") }
+            }
+            if status?.isCancelled == true {
+                throw CaptureError("Capture cancelled before writer init")
             }
             let recorder = try Recorder(
                 options, display: displays[options.display - 1], allowMic: mic, status: status
@@ -225,6 +240,11 @@ final class Recorder: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Sen
     }
 
     private func start() {
+        if status?.isCancelled == true {
+            stopTime = now
+            fail(CaptureError("Capture cancelled before startCapture"))
+            return
+        }
         if followMic {
             microphone = Microphone(queue: queue) { [weak self] sample, pts in
                 guard let self, !self.draining, !self.finishing else { return }
@@ -237,6 +257,10 @@ final class Recorder: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Sen
             queue.async { [self] in
                 guard !finishing, stopTime == nil else { return }
                 if let error { fail(error); return }
+                if status?.isCancelled == true {
+                    fail(CaptureError("Capture cancelled during startCapture"))
+                    return
+                }
                 installControls()
             }
         }
